@@ -2,7 +2,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import QWidget, QVBoxLayout
 from app.ui.widgets.drop_zone import DropZone
 from app.core.models import ProxyConfig
-from app.storage.parsers import parse_proxies
+from app.ui.module_views._proxy_import import load_proxy_file
 from app.i18n import tr, i18n
 
 
@@ -33,12 +33,7 @@ class ProxyCheckerConfigWidget(QWidget):
         self._proxy_drop.set_label(tr("proxy_label"))
 
     def _on_proxy_file(self, path: str) -> None:
-        try:
-            self._proxies = parse_proxies(path)
-            self._proxy_drop.set_status(tr("n_proxies_loaded").format(n=len(self._proxies)))
-        except Exception as e:
-            self._proxies = []
-            self._proxy_drop.set_status(tr("error_fmt").format(e=e))
+        self._proxies = load_proxy_file(path, self._proxy_drop)
 
     def get_proxies(self) -> list[ProxyConfig]:
         """Возвращает список прокси."""

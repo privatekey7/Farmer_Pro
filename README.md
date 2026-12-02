@@ -42,6 +42,19 @@ pip install -r requirements.txt
 python main.py
 ```
 
+### Proxy file
+
+Use one entry per line. Blank lines and lines beginning with `#` are ignored.
+All modules accept `host:port`, `host:port:user:pass`, `user:pass:host:port`,
+`user:pass@host:port`, and `host:port@user:pass`, with an optional
+`http://`, `https://`, `socks5://`, or `socks5h://` prefix. With no prefix,
+the app uses HTTP to reach the proxy; it can still tunnel HTTPS traffic.
+Put IPv6 addresses in brackets (for example, `[2001:db8::1]:8080`).
+If a password makes the format ambiguous, use a URL such as
+`http://user:p%40ss%3Aword@proxy.example:8080`.
+SOCKS4 is not supported; use a SOCKS5 or HTTP endpoint instead.
+The app shows how many lines it skipped and logs their line numbers to the console.
+
 ### Updating
 
 ```bash
@@ -89,6 +102,19 @@ cd Farmer_Pro
 pip install -r requirements.txt
 python main.py
 ```
+
+### Файл прокси
+
+Указывайте по одному прокси на строку. Пустые строки и строки с `#` в начале
+пропускаются. Все модули принимают `host:port`, `host:port:user:pass`,
+`user:pass:host:port`, `user:pass@host:port` и `host:port@user:pass`.
+Можно добавить префикс `http://`, `https://`, `socks5://` или `socks5h://`.
+По умолчанию используется HTTP для подключения к прокси, в том числе
+для HTTPS-трафика. IPv6 пишется в квадратных скобках: `[2001:db8::1]:8080`.
+Если пароль затрудняет разбор строки, используйте URL, например
+`http://user:p%40ss%3Aword@proxy.example:8080`.
+SOCKS4 не поддерживается: используйте SOCKS5 или HTTP.
+Приложение показывает число пропущенных строк и выводит их номера в консоль.
 
 ### Обновление
 

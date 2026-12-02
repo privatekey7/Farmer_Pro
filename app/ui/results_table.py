@@ -178,6 +178,8 @@ class ResultsTable(QWidget):
             cell_text = self._format_cell(col, row_data.get(col, ""))
             item = QTableWidgetItem(cell_text)
             item.setTextAlignment(Qt.AlignCenter)
+            if col == "detail" and cell_text:
+                item.setToolTip(cell_text)
 
             # Color status column
             if col == "status":
