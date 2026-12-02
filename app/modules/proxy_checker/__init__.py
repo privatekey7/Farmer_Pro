@@ -3,6 +3,8 @@ import asyncio
 import threading
 from typing import AsyncIterator
 
+import httpx
+
 from app.core.base_module import BaseModule
 from app.core.models import RunContext, Result, ResultStatus, ProxyConfig, ColumnDef
 from app.integrations.pixelscan_client import check_quality
@@ -13,14 +15,31 @@ CONCURRENCY = 100
 
 
 async def _check_proxy_async(proxy: ProxyConfig, stop_event: threading.Event) -> Result:
+    proxy_type = proxy.protocol.upper()
     if stop_event.is_set():
-        return Result(item=proxy.to_url(), status=ResultStatus.ERROR, error="Stopped")
-    try:
-        data = await check_quality(proxy)
-        data["proxy_type"] = proxy.protocol.upper()
-        return Result(item=proxy.to_url(), status=ResultStatus.OK, data=data)
-    except Exception as e:
-        return Result(item=proxy.to_url(), status=ResultStatus.ERROR, error=str(e) or type(e).__name__)
+        detail = "Stopped"
+    else:
+        try:
+            data = await check_quality(proxy)
+        except httpx.ProxyError as e:
+            status_code = str(e).partition(" ")[0]
+            if status_code == "407":
+                detail = "Proxy authentication required (HTTP 407)"
+            elif len(status_code) == 3 and status_code.isascii() and status_code.isdecimal():
+                detail = f"Proxy rejected the connection (HTTP {status_code})"
+            else:
+                detail = "Proxy connection rejected"
+        except (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException):
+            detail = "Connection timed out"
+        except Exception as e:
+            detail = type(e).__name__
+        else:
+            data["proxy_type"] = proxy_type
+            return Result(item=proxy.to_url(), status=ResultStatus.OK, data=data)
+    return Result(
+        item=proxy.to_url(), status=ResultStatus.ERROR,
+        data={"proxy_type": proxy_type, "detail": detail}, error=detail,
+    )
 
 
 class ProxyCheckerModule(BaseModule):
@@ -35,6 +54,7 @@ class ProxyCheckerModule(BaseModule):
             ColumnDef(key="proxy_type",  label="Type"),
             ColumnDef(key="quality",     label="Quality"),
             ColumnDef(key="latency_ms",  label="Latency",     fmt="{} ms", sort_type="numeric"),
+            ColumnDef(key="detail",      label="Details"),
         ]
 
     def __init__(self) -> None:

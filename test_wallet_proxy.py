@@ -1,15 +1,19 @@
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import httpx
 from PySide6.QtWidgets import QApplication
 
 from app.core.models import ProxyConfig, ResultStatus, RunContext
 from app.integrations.http_pool import ProxyDead
+from app.integrations.pixelscan_client import PIXELSCAN_URL
 from app.integrations.proxy_utils import ProxyRotator
 from app.modules.evm_balance_checker import EvmBalanceCheckerModule
+from app.modules.proxy_checker import ProxyCheckerModule, _check_proxy_async
 
 
 class ProxyRotatorTest(unittest.TestCase):
@@ -63,3 +67,36 @@ class EvmWalletProxyTest(unittest.TestCase):
         self.assertEqual(result.status, ResultStatus.ERROR)
         self.assertIn("407", result.error)
         self.assertLessEqual(fetch.call_count, 2)
+
+
+class ProxyCheckerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pixelscan_404_is_reachable_with_unknown_quality(self):
+        proxy = ProxyConfig("proxy.example", 8080)
+        response = httpx.Response(404, request=httpx.Request("GET", PIXELSCAN_URL))
+        client = AsyncMock()
+        client.get.return_value = response
+        with patch("app.integrations.pixelscan_client.build_client") as build:
+            build.return_value.__aenter__.return_value = client
+            result = await _check_proxy_async(proxy, threading.Event())
+
+        client.get.assert_awaited_once()
+        self.assertEqual(result.status, ResultStatus.OK)
+        self.assertEqual(result.data["quality"], "unknown")
+        self.assertEqual(result.data["detail"], "Pixelscan HTTP 404")
+        self.assertIn("detail", [column.key for column in ProxyCheckerModule.column_schema(None)])
+
+    async def test_connect_407_is_a_proxy_authentication_error(self):
+        async def reject(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(reject, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            proxy = ProxyConfig("127.0.0.1", port, "example-user", "example-password")
+            result = await _check_proxy_async(proxy, threading.Event())
+
+        self.assertEqual(result.status, ResultStatus.ERROR)
+        self.assertEqual(result.data["detail"], "Proxy authentication required (HTTP 407)")
