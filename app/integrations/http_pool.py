@@ -14,14 +14,19 @@ import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 
 import curl_cffi.requests as cffi_requests
+from curl_cffi.requests.exceptions import SSLError
 
 IMPERSONATE = "chrome124"
 _MAX_IDLE_PER_KEY = 32
 
 _POOL_LOCK = threading.Lock()
 _POOL: dict[str, list[cffi_requests.Session]] = {}
+_BLOCKED_TTL = 60.0
+_BLOCKED_LOCK = threading.Lock()
+_BLOCKED: dict[tuple[str, str], tuple[float, str]] = {}
 
 
 def _new_session(proxy: str | None) -> cffi_requests.Session:
@@ -59,25 +64,55 @@ def session(proxy: str | None) -> Iterator[cffi_requests.Session]:
 
 
 class ProxyDead(RuntimeError):
-    """Прокси отверг подключение (407 / CONNECT не удался) — повторять через него бессмысленно."""
+    """Прокси отклонил авторизацию (407) — повторять через него бессмысленно."""
 
     def __init__(self, proxy: str | None, msg: str):
         super().__init__(msg)
         self.proxy = proxy
 
 
+class DestinationUnavailable(RuntimeError):
+    pass
+
+
+def _destination_key(url: str, proxy: str) -> tuple[str, str]:
+    return proxy, urlsplit(url).hostname or ""
+
+
+def blocked_destination(url: str, proxy: str | None) -> str | None:
+    if not proxy:
+        return None
+    key = _destination_key(url, proxy)
+    with _BLOCKED_LOCK:
+        entry = _BLOCKED.get(key)
+        if entry:
+            if entry[0] > time.monotonic():
+                return entry[1]
+            del _BLOCKED[key]
+    return None
+
+
 def _is_proxy_failure(err: Exception) -> bool:
-    s = str(err)
-    return "CONNECT tunnel failed" in s or "response 407" in s
+    return "CONNECT tunnel failed, response 407" in str(err)
 
 
 def request(method: str, url: str, proxy: str | None, **kw: Any) -> cffi_requests.Response:
+    blocked = blocked_destination(url, proxy)
+    if blocked:
+        raise DestinationUnavailable(blocked)
     try:
         with session(proxy) as s:
             return s.request(method, url, **kw)
     except Exception as e:
         if proxy and _is_proxy_failure(e):
             raise ProxyDead(proxy, f"прокси недоступен: {str(e)[:120]}") from e
+        if proxy and ("CONNECT tunnel failed, response 403" in str(e) or isinstance(e, SSLError)):
+            key = _destination_key(url, proxy)
+            reason = f"{key[1]}: " + (
+                "TLS failure" if isinstance(e, SSLError) else "proxy CONNECT 403")
+            with _BLOCKED_LOCK:
+                _BLOCKED[key] = (time.monotonic() + _BLOCKED_TTL, reason)
+            raise DestinationUnavailable(reason) from e
         raise
 
 

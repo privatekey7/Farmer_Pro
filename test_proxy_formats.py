@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import requests
@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QHeaderView
 
 from app.core.exceptions import ParseError
 from app.core.models import ProxyConfig, Result, ResultStatus
-from app.integrations import http_pool
+from app.integrations import http_pool, onchain
 from app.integrations.hyperliquid_client import _post
 from app.modules.proxy_checker import ProxyCheckerModule
 from app.storage.parsers import _parse_proxy_line, parse_proxies
@@ -138,6 +138,63 @@ class ProxyTransportTest(unittest.TestCase):
                 server.shutdown()
                 worker.join()
         self.assertEqual(connects, ["api.hyperliquid.xyz:443"])
+
+    def test_rpc_connect_403_falls_back_without_discarding_proxy(self):
+        connects = []
+
+        class Reject(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                connects.append(self.path)
+                self.send_error(403)
+
+            def log_message(self, *args):
+                pass
+
+        blocked = "https://blocked.example/rpc"
+        backup = "https://backup.example/rpc"
+        rpc_post = onchain._post
+
+        def post(url, payload, proxy):
+            if url == backup:
+                return "0x123"
+            return rpc_post(url, payload, proxy)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Reject) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                proxy = ProxyConfig("127.0.0.1", server.server_port).to_url()
+                with patch.dict("os.environ", {"NO_PROXY": "", "no_proxy": ""}), \
+                        patch.object(onchain, "rpc_urls", return_value=[blocked, backup]), \
+                        patch.object(onchain, "_post", side_effect=post) as rpc, \
+                        patch.object(onchain, "_BAD_RPC", {}):
+                    result = onchain.native_balance(1, "0x" + "a" * 40, proxy)
+                self.assertEqual(result, 0x123)
+                self.assertEqual([c.args[2] for c in rpc.call_args_list], [proxy, proxy])
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(connects, ["blocked.example:443"])
+
+    def test_blocked_destination_cache_is_per_host_and_proxy(self):
+        from contextlib import contextmanager
+
+        send = Mock(side_effect=[
+            OSError("CONNECT tunnel failed, response 403"), "other host", "other proxy",
+        ])
+
+        @contextmanager
+        def session(_proxy):
+            yield Mock(request=send)
+
+        with patch.object(http_pool, "session", side_effect=session), patch.object(http_pool, "_BLOCKED", {}):
+            with self.assertRaisesRegex(http_pool.DestinationUnavailable, "CONNECT 403"):
+                http_pool.get("https://one.example/a", "proxy1")
+            with self.assertRaisesRegex(http_pool.DestinationUnavailable, "CONNECT 403"):
+                http_pool.get("https://one.example/b", "proxy1")
+            self.assertEqual(http_pool.get("https://two.example", "proxy1"), "other host")
+            self.assertEqual(http_pool.get("https://one.example", "proxy2"), "other proxy")
+        self.assertEqual(send.call_count, 3)
 
 
 class ProxyDetailsTest(unittest.TestCase):

@@ -16,10 +16,7 @@ from app.integrations.proxy_utils import ProxyRotator
 # только из проверенных компонентов, агрегат Rabby — лишь контроль, баланс
 # принимается при согласии двух независимых выборок, иначе UNVERIFIED.
 
-# UNVERIFIED/ERROR перепроверяются позже: заражение Rabby «залипает» на
-# адресе на десятки секунд, и через паузу кошелёк обычно проверяется чисто.
-RECHECK_ROUNDS = 2
-RECHECK_DELAY_SEC = 30
+WALLET_CHECK_TIMEOUT_SEC = 14
 
 _STATUS = {
     "OK": ResultStatus.OK,
@@ -61,6 +58,9 @@ def _to_result(res: dict) -> Result:
             "active_chains":  chains,
             "chains":         chains,
             "top_chain_usd":  top_chain_usd,
+            "skipped_sources": res.get("skipped_sources", {}),
+            "detail": "; ".join(f"{name}: {reason}" for name, reason in
+                                sorted(res.get("skipped_sources", {}).items())),
             "_detail":        {"tokens_data": tokens_data, "protocols_data": protocols_data},
         },
         error=res.get("error") or None,
@@ -72,7 +72,8 @@ def _check_wallet_sync(
     rotator: ProxyRotator,
     stop_event: threading.Event,
 ) -> Result:
-    return _to_result(check_wallet(address, rotator, stop_event))
+    return _to_result(check_wallet(address, rotator, stop_event, timeout=WALLET_CHECK_TIMEOUT_SEC,
+                                   allow_partial=True))
 
 
 class _EvmSignals(QObject):
@@ -94,6 +95,7 @@ class EvmBalanceCheckerModule(BaseModule):
             ColumnDef(key="top_tokens",     label="Top Tokens"),
             ColumnDef(key="active_chains",  label="Chains"),
             ColumnDef(key="top_chain_usd",  label="Top Chain"),
+            ColumnDef(key="detail",         label="Skipped Sources", width=260),
         ]
 
     def __init__(self) -> None:
@@ -121,61 +123,53 @@ class EvmBalanceCheckerModule(BaseModule):
 
         wallets = self._widget.get_wallets()
         proxies = self._widget.get_proxies()
-        rotator = ProxyRotator(proxies)
+        distinct_proxies = {proxy.to_url(): proxy for proxy in proxies}
+        rotator = ProxyRotator(list(distinct_proxies.values()))
+        proxy_count = len(distinct_proxies)
+        logger = ctx.extra.get("logger")
 
         # Параллельность: ограничение — сеть, не CPU. Раньше использовался
         # дефолтный executor (max ~12-32 потока), и он был узким горлышком
         # независимо от ctx.concurrency. Теперь пул сразу под нужный размер.
         concurrency = max(1, min(int(ctx.concurrency or 16), 200, max(1, len(wallets))))
-        # Каждый кошелёк держит в полёте 2+ выборки через разные прокси, каждая —
-        # 5–15 запросов к Rabby. Замер на 100 прокси: 30 кошельков одновременно —
-        # без 429 и с минимумом UNVERIFIED; 60 — почти не быстрее, UNVERIFIED
-        # вдвое больше. Поэтому не больше ~1 кошелька на 3 прокси.
-        if proxies:
-            concurrency = min(concurrency, max(4, len(proxies) // 3))
+        # Две независимые выборки на кошелёк.
+        if proxy_count:
+            concurrency = min(concurrency, max(1, proxy_count // 2))
+        if logger:
+            logger.info(f"Checking {len(wallets)} EVM wallets with {proxy_count} distinct proxies "
+                        f"({concurrency} wallets at a time)…")
         semaphore = asyncio.Semaphore(concurrency)
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="evm-wallet")
 
-        async def _indexed_check(idx: int, addr: str) -> tuple[int, Result]:
-            result = Result(item=addr, status=ResultStatus.ERROR, error="Stopped")
-            for attempt in range(RECHECK_ROUNDS + 1):
-                if attempt:
-                    # Пауза вне семафора: слот занимают другие кошельки.
-                    for _ in range(int(RECHECK_DELAY_SEC * 2)):
-                        if self._stop_event.is_set():
-                            return idx, result
-                        await asyncio.sleep(0.5)
-                async with semaphore:
-                    if self._stop_event.is_set():
-                        return idx, result
-                    result = await loop.run_in_executor(
-                        executor, _check_wallet_sync, addr, rotator, self._stop_event
-                    )
-                if result.status not in (ResultStatus.UNVERIFIED, ResultStatus.ERROR) or rotator.is_empty():
-                    break
-            return idx, result
+        async def _check(addr: str) -> Result:
+            async with semaphore:
+                if self._stop_event.is_set():
+                    return Result(item=addr, status=ResultStatus.ERROR, error="Stopped")
+                return await loop.run_in_executor(
+                    executor, _check_wallet_sync, addr, rotator, self._stop_event
+                )
 
-        tasks = [asyncio.create_task(_indexed_check(i, addr)) for i, addr in enumerate(wallets)]
-        buffer: dict[int, Result] = {}
-        next_idx = 0
+        tasks = [asyncio.create_task(_check(addr)) for addr in wallets]
         try:
             for fut in asyncio.as_completed(tasks):
                 if self._stop_event.is_set():
                     fut.close()  # as_completed yields coroutines; close unawaited one
-                    for t in tasks:
-                        t.cancel()
                     break
-                idx, result = await fut
-                buffer[idx] = result
-                while next_idx in buffer:
-                    r = buffer.pop(next_idx)
-                    detail = r.data.pop("_detail", {})
-                    self._results.append(r)
-                    self._details[r.item] = detail
-                    yield r
-                    next_idx += 1
+                result = await fut
+                if self._stop_event.is_set():
+                    break
+                detail = result.data.pop("_detail", {})
+                self._results.append(result)
+                self._details[result.item] = detail
+                completed = len(self._results)
+                if logger and (completed == 1 or completed % 10 == 0 or completed == len(wallets)):
+                    logger.info(f"EVM wallets checked: {completed}/{len(wallets)}")
+                yield result
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             executor.shutdown(wait=False, cancel_futures=True)
             self._signals.run_complete.emit(list(self._results), dict(self._details))
 
