@@ -130,7 +130,8 @@ def _post(url: str, payload: dict, proxy: str | None) -> Any:
     return body["result"]
 
 
-def call(chain_id: int, method: str, params: list, proxy: str | None = None) -> Any:
+def call(chain_id: int, method: str, params: list, proxy: str | None = None,
+         *, rounds: int = ONCHAIN_ROUNDS) -> Any:
     """Исчерпывающий перебор всех RPC сети, ONCHAIN_ROUNDS раундов.
 
     Ноды опрашиваются по очереди, но с хеджем: упавшая нода сразу сменяется
@@ -150,23 +151,33 @@ def call(chain_id: int, method: str, params: list, proxy: str | None = None) -> 
             except http_pool.ProxyDead:
                 raise
             except Exception as e:  # noqa: BLE001
-                errors.append(f"{url.split('/')[2]}: {str(e)[:50]}")
+                errors.append(str(e) if isinstance(e, http_pool.DestinationUnavailable)
+                              else f"{url.split('/')[2]}: {type(e).__name__}")
                 with _BAD_LOCK:
                     _BAD_RPC[(url, proxy or "")] = time.time() + BAD_COOLDOWN
                 raise
         return run
 
-    for rnd in range(max(1, ONCHAIN_ROUNDS)):
+    for rnd in range(rounds):
+        available = []
+        for url in urls:
+            blocked = http_pool.blocked_destination(url, proxy)
+            if blocked:
+                errors.append(blocked)
+            else:
+                available.append(url)
+        if not available:
+            break
         now = time.time()
         with _BAD_LOCK:
-            order = [u for u in urls if _BAD_RPC.get((u, proxy or ""), 0) <= now] or list(urls)
+            order = [u for u in available if _BAD_RPC.get((u, proxy or ""), 0) <= now] or available
         try:
             return first_success([attempt(u) for u in order], ONCHAIN_RPC_HEDGE_SEC)
         except http_pool.ProxyDead:
             raise
         except Exception:  # noqa: BLE001
             pass
-        if rnd + 1 < ONCHAIN_ROUNDS:
+        if rnd + 1 < rounds and not all(http_pool.blocked_destination(u, proxy) for u in urls):
             time.sleep(1.5 * (rnd + 1))
     raise OnchainUnavailable(f"RPC chain_id={chain_id}: все {len(urls)} нод недоступны: " + "; ".join(errors[-3:]))
 
@@ -177,25 +188,27 @@ def _hex_to_int(x: Any) -> int:
     raise RuntimeError(f"неожиданный ответ RPC: {x!r}")
 
 
-def native_balance(chain_id: int, address: str, proxy: str | None = None) -> int:
-    return _hex_to_int(call(chain_id, "eth_getBalance", [address, "latest"], proxy))
+def native_balance(chain_id: int, address: str, proxy: str | None = None,
+                   *, rounds: int = ONCHAIN_ROUNDS) -> int:
+    return _hex_to_int(call(chain_id, "eth_getBalance", [address, "latest"], proxy, rounds=rounds))
 
 
-def erc20_balance(chain_id: int, token: str, address: str, proxy: str | None = None) -> int:
+def erc20_balance(chain_id: int, token: str, address: str, proxy: str | None = None,
+                  *, rounds: int = ONCHAIN_ROUNDS) -> int:
     data = "0x70a08231" + address[2:].lower().rjust(64, "0")
-    res = call(chain_id, "eth_call", [{"to": token, "data": data}, "latest"], proxy)
+    res = call(chain_id, "eth_call", [{"to": token, "data": data}, "latest"], proxy, rounds=rounds)
     if res in ("0x", "", None):
         return 0
     return _hex_to_int(res)
 
 
 def token_amount(chain_id: int, token_id: str, address: str, decimals: int, is_native: bool,
-                 proxy: str | None = None) -> float:
+                 proxy: str | None = None, *, rounds: int = ONCHAIN_ROUNDS) -> float:
     """Количество токена на адресе по данным сети.
 
     Бросает OnchainUnavailable, если ни один RPC сети не ответил. Повторные
     проверки одного токена в выборках кошелька дедуплицирует balance_verifier.
     """
-    raw = (native_balance(chain_id, address, proxy) if is_native
-           else erc20_balance(chain_id, token_id, address, proxy))
+    raw = (native_balance(chain_id, address, proxy, rounds=rounds) if is_native
+           else erc20_balance(chain_id, token_id, address, proxy, rounds=rounds))
     return raw / (10 ** int(decimals))

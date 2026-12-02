@@ -18,7 +18,7 @@ from app.integrations.http_pool import PerKeyLimiter
 
 LIGHTER_API_URL = "https://mainnet.zklighter.elliot.ai/api/v1/account"
 APPCHAIN_RATE_PER_SEC = 4.0  # на один IP
-APPCHAIN_TIMEOUT = 8
+APPCHAIN_TIMEOUT = 4
 
 _LIMITER = PerKeyLimiter(APPCHAIN_RATE_PER_SEC)
 
@@ -42,7 +42,7 @@ def get_positions(address: str, proxy: str | None = None) -> dict[str, Any]:
                 time.sleep(pause if proxy else min(3.0 * (attempt + 1), 30.0))
                 continue
             break
-        except http_pool.ProxyDead:
+        except (http_pool.ProxyDead, http_pool.DestinationUnavailable):
             raise
         except Exception as e:  # noqa: BLE001
             last = e

@@ -2,6 +2,7 @@ from __future__ import annotations
 from math import inf
 import threading
 import time
+from typing import AbstractSet
 
 import httpx
 
@@ -41,7 +42,8 @@ class ProxyRotator:
         self._lock = threading.Lock()
         self._cooldown_until: dict[str, float] = {}
 
-    def next(self) -> ProxyConfig | None:
+    def next(self, exclude: AbstractSet[str] = frozenset(), *,
+             allow_cooldown_fallback: bool = True) -> ProxyConfig | None:
         if not self._proxies:
             return None
         with self._lock:
@@ -49,10 +51,13 @@ class ProxyRotator:
             for _ in range(len(self._proxies)):
                 proxy = self._proxies[self._index % len(self._proxies)]
                 self._index += 1
-                if self._cooldown_until.get(proxy.to_url(), 0.0) <= now:
+                url = proxy.to_url()
+                if url not in exclude and self._cooldown_until.get(url, 0.0) <= now:
                     return proxy
+            if not allow_cooldown_fallback:
+                return None
             return min(
-                (p for p in self._proxies if self._cooldown_until.get(p.to_url(), 0.0) < inf),
+                (p for p in self._proxies if p.to_url() not in exclude and self._cooldown_until.get(p.to_url(), 0.0) < inf),
                 key=lambda p: self._cooldown_until.get(p.to_url(), 0.0),
                 default=None,
             )
