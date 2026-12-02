@@ -59,7 +59,7 @@ def session(proxy: str | None) -> Iterator[cffi_requests.Session]:
 
 
 class ProxyDead(RuntimeError):
-    """Прокси отверг подключение (407 / CONNECT не удался) — повторять через него бессмысленно."""
+    """Прокси отклонил авторизацию (407) — повторять через него бессмысленно."""
 
     def __init__(self, proxy: str | None, msg: str):
         super().__init__(msg)
@@ -67,8 +67,7 @@ class ProxyDead(RuntimeError):
 
 
 def _is_proxy_failure(err: Exception) -> bool:
-    s = str(err)
-    return "CONNECT tunnel failed" in s or "response 407" in s
+    return "CONNECT tunnel failed, response 407" in str(err)
 
 
 def request(method: str, url: str, proxy: str | None, **kw: Any) -> cffi_requests.Response:
