@@ -54,7 +54,7 @@ class ProxyCheckerModule(BaseModule):
             ColumnDef(key="proxy_type",  label="Type"),
             ColumnDef(key="quality",     label="Quality"),
             ColumnDef(key="latency_ms",  label="Latency",     fmt="{} ms", sort_type="numeric"),
-            ColumnDef(key="detail",      label="Details"),
+            ColumnDef(key="detail",      label="Details",    width=260),
         ]
 
     def __init__(self) -> None:

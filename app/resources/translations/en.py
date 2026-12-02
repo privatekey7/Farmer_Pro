@@ -13,6 +13,8 @@ TRANSLATIONS: dict[str, str] = {
     "n_addresses_loaded": "✓ {n} addresses loaded",
     "n_wallets_loaded": "✓ {n} wallets loaded",
     "n_proxies_loaded": "✓ {n} proxies loaded",
+    "proxy_import_with_rejections": "{n} proxies loaded; {rejected} skipped. See the console for details.",
+    "proxy_file_encoding_error": "Proxy file could not be read as UTF-8.",
     "n_tokens_loaded": "✓ {n} tokens loaded",
     "error_fmt": "Error: {e}",
 
