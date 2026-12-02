@@ -188,9 +188,13 @@ def _verify_tokens(tokens: list[dict], address: str, chain_map: dict[str, dict[s
     todo = [(i, t) for i, t in enumerate(tokens) if _token_value(t) >= ONCHAIN_MIN_USD]
 
     def check(t: dict) -> Any:
-        return lambda: memo.get(("onchain",) + _token_key(t),
-                                lambda: _onchain_verify_token(t, address, chain_map, proxy,
-                                                              fast=skipped is not None))
+        def fetch():
+            return _onchain_verify_token(t, address, chain_map, proxy, fast=skipped is not None)
+
+        key = ("onchain",) + _token_key(t)
+        if skipped is not None:
+            return lambda: _shared_source(memo, key, proxy, fetch)
+        return lambda: memo.get(key, fetch)
 
     amounts = run_parallel({i: check(t) for i, t in todo})
     out: list[dict] = []
@@ -448,6 +452,24 @@ def _rep(cluster: list[dict[str, Any]]) -> dict[str, Any]:
     return min(cluster, key=lambda s: s["total_usd"])
 
 
+def _fallback_snapshot(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    def evidence(snap: dict[str, Any]) -> tuple[int, int, int]:
+        return (len(snap.get("_confirmed", ())), -len(snap.get("skipped_sources", {})),
+                not _is_tainted(snap) and not snap.get("_protocols_foreign", False))
+
+    best = max(map(evidence, snapshots))
+    return _rep(_largest_agreeing_cluster([snap for snap in snapshots if evidence(snap) == best]))
+
+
+def _partial_agreement(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_coverage: dict[frozenset[str], list[dict[str, Any]]] = {}
+    for snap in snapshots:
+        by_coverage.setdefault(frozenset(snap.get("skipped_sources", {})), []).append(snap)
+    groups = [_largest_agreeing_cluster(group) for coverage, group in by_coverage.items()
+              if not any(other < coverage for other in by_coverage)]
+    return max(groups, key=len, default=[])
+
+
 def _build_tokens_data(tokens: list[dict]) -> list[dict]:
     """Из сырых токенов Rabby строит tokens_data для таблицы/экспорта."""
     out = []
@@ -466,12 +488,33 @@ def _build_tokens_data(tokens: list[dict]) -> list[dict]:
     return out
 
 
+class _MemoSourceError(RuntimeError):
+    def __init__(self, proxy: str | None):
+        super().__init__("Shared source failed")
+        self.proxy = proxy
+
+
+def _shared_source(shared: Memo, key: tuple, proxy: str | None, fetch):
+    def load():
+        try:
+            return fetch()
+        except Exception as error:
+            raise _MemoSourceError(proxy) from error
+
+    try:
+        return shared.get(key, load)
+    except _MemoSourceError as error:
+        if error.proxy != proxy:
+            return shared.get((*key, proxy), fetch)
+        raise error.__cause__ from None
+
+
 def _appchain_positions(address: str, proxy: str | None, shared: Memo) -> dict[str, Any]:
     from app.integrations import hyperliquid_client, lighter_client, polymarket_client
 
     return run_parallel({
-        name: (lambda name=name, source=source: shared.get(
-            ("native", name), lambda: source.get_positions(address, proxy)))
+        name: (lambda name=name, source=source: _shared_source(
+            shared, ("native", name), proxy, lambda: source.get_positions(address, proxy)))
         for name, source in (("hyperliquid", hyperliquid_client), ("lighter", lighter_client),
                              ("polymarket", polymarket_client))
     })
@@ -867,7 +910,7 @@ def _finalize(chosen: dict[str, Any], snapshots: list[dict[str, Any]], corrobora
     else:
         values = sorted(round(s["total_usd"], 2) for s in snapshots)
         chosen["status"] = "UNVERIFIED"
-        chosen["error"] = f"баланс не подтверждён: выборки {values}, взято консервативное ${chosen['total_usd']:.2f}"
+        chosen["error"] = f"баланс не подтверждён: выборки {values}, показано ${chosen['total_usd']:.2f}"
     return chosen
 
 
@@ -1009,15 +1052,25 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
             if len(complete) >= need:
                 result = _finalize(_rep(complete), snapshots, corroborated=True)
                 break
-            cluster = _largest_agreeing_cluster(eligible)
+            cluster = _partial_agreement(eligible) if allow_partial else _largest_agreeing_cluster(eligible)
+            if allow_partial and cluster:
+                representative = _rep(cluster)
+                best = _fallback_snapshot(snapshots)
+                if (representative.get("skipped_sources") and
+                        set(best.get("skipped_sources", {})) < set(representative["skipped_sources"]) and
+                        set(best.get("_confirmed", ())) > set(representative.get("_confirmed", ()))):
+                    cluster = []
             if len(cluster) >= need:
                 result = _finalize(_rep(cluster), snapshots, corroborated=True, full_coverage=False)
                 break
             top_up(retry_after)
 
         if result is None and snapshots:
-            cluster = _largest_agreeing_cluster(_eligible(snapshots) or snapshots)
-            result = _finalize(_rep(cluster), snapshots, corroborated=False)
+            candidates = _eligible(snapshots) or snapshots
+            chosen = (_fallback_snapshot(snapshots if all(s.get("skipped_sources") for s in candidates)
+                                         else candidates) if allow_partial
+                      else _rep(_largest_agreeing_cluster(candidates)))
+            result = _finalize(chosen, snapshots, corroborated=False)
         if result is None:
             if not allow_partial and last_error and time.monotonic() < deadline:
                 return _error_result(address, str(last_error))
