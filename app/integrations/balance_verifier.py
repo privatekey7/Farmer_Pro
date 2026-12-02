@@ -36,7 +36,8 @@ from typing import Any
 
 from app.core import diskcache
 from app.core.parallel import Memo, run_parallel, unwrap
-from app.integrations.http_pool import DestinationUnavailable, ProxyDead, retry_after as http_retry_after
+from app.integrations.http_pool import DestinationUnavailable, ProxyDead, ProxyPaymentRequired
+from app.integrations.http_pool import retry_after as http_retry_after
 from app.integrations.proxy_utils import ProxyRotator
 from app.integrations.rabby_client import RabbyClient, RabbyThrottle
 
@@ -524,6 +525,8 @@ def _source_error(error: Exception) -> str:
     for cause in _error_chain(error):
         if isinstance(cause, DestinationUnavailable):
             return str(cause)
+        if isinstance(cause, ProxyPaymentRequired):
+            return str(cause)
         if isinstance(cause, ProxyDead):
             return "Proxy authentication failed (CONNECT 407)"
         status = getattr(getattr(cause, "response", None), "status_code", 0)
@@ -937,7 +940,7 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
     max_attempts = max_fetches if allow_partial else max(RETRY_ATTEMPTS, max_fetches * 3)
 
     if rotator.is_empty():
-        return _error_result(address, "Нет доступных прокси")
+        return _error_result(address, rotator.rejection_reason() or "Нет доступных прокси")
 
     snapshots: list[dict[str, Any]] = []
     pending: dict[Future, str] = {}
@@ -1033,8 +1036,9 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
                 except Exception as e:  # noqa: BLE001
                     last_error = e
                     err_str = str(e).lower()
-                    if any(isinstance(cause, ProxyDead) for cause in _error_chain(e)):
-                        rotator.cooldown(proxy, float("inf"))
+                    rejected = next((cause for cause in _error_chain(e) if isinstance(cause, ProxyDead)), None)
+                    if rejected is not None:
+                        rotator.reject(proxy, _source_error(rejected))
                     elif "timeout" in err_str or "timed out" in err_str:
                         rotator.cooldown(proxy, PROXY_COOLDOWN_TIMEOUT_SEC)
                     elif _is_rate_limited(e):
@@ -1078,7 +1082,8 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
                       else _source_error(last_error) if last_error else "")
             if timeout is not None and time.monotonic() >= deadline:
                 reason = f"EVM verification timed out after {timeout:g}s" + (f"; last failure: {reason}" if reason else "")
-            return _error_result(address, reason or "No eligible proxy available (rejected or on cooldown)")
+            return _error_result(address, reason or rotator.rejection_reason()
+                                 or "No eligible proxy available (rejected or on cooldown)")
         for n in result["notes"]:
             logger.info("[%s] %s", address[:10], n)
         for source, reason in result.get("skipped_sources", {}).items():
