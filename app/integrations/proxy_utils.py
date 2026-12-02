@@ -1,4 +1,5 @@
 from __future__ import annotations
+from math import inf
 import threading
 import time
 
@@ -30,8 +31,8 @@ class ProxyRotator:
     """Round-robin ротатор прокси. Thread-safe. Возвращает None если список пустой.
 
     ``cooldown(url, seconds)`` временно исключает прокси из выдачи (429/таймаут,
-    ``inf`` — мёртвый прокси). Если на паузе все, выдаётся тот, что освободится
-    раньше остальных.
+    ``inf`` — исключает до конца прогона). Если все доступные прокси на паузе,
+    выдаётся тот, что освободится раньше остальных.
     """
 
     def __init__(self, proxies: list[ProxyConfig]) -> None:
@@ -50,7 +51,11 @@ class ProxyRotator:
                 self._index += 1
                 if self._cooldown_until.get(proxy.to_url(), 0.0) <= now:
                     return proxy
-            return min(self._proxies, key=lambda p: self._cooldown_until.get(p.to_url(), 0.0))
+            return min(
+                (p for p in self._proxies if self._cooldown_until.get(p.to_url(), 0.0) < inf),
+                key=lambda p: self._cooldown_until.get(p.to_url(), 0.0),
+                default=None,
+            )
 
     def cooldown(self, proxy_url: str, seconds: float) -> None:
         with self._lock:
@@ -58,7 +63,8 @@ class ProxyRotator:
             self._cooldown_until[proxy_url] = max(self._cooldown_until.get(proxy_url, 0.0), until)
 
     def is_empty(self) -> bool:
-        return not self._proxies
+        with self._lock:
+            return all(self._cooldown_until.get(p.to_url(), 0.0) == inf for p in self._proxies)
 
     def __len__(self) -> int:
         return len(self._proxies)
