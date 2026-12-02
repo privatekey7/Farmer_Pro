@@ -24,7 +24,7 @@ from app.integrations.http_pool import PerKeyLimiter
 
 HL_API_URL = "https://api.hyperliquid.xyz/info"
 HL_RATE_PER_SEC = 9.0  # на один IP (weight 2 → 1080/мин < 1200)
-APPCHAIN_TIMEOUT = 8
+APPCHAIN_TIMEOUT = 4
 
 _LIMITER = PerKeyLimiter(HL_RATE_PER_SEC)
 _PRICES = Memo(ttl=60)
@@ -48,7 +48,7 @@ def _post(payload: dict, proxy: str | None) -> Any:
             if resp.status_code != 200:
                 raise HyperliquidError(f"HTTP {resp.status_code} from Hyperliquid ({payload.get('type')})")
             return resp.json()
-        except (HyperliquidError, http_pool.ProxyDead):
+        except (HyperliquidError, http_pool.ProxyDead, http_pool.DestinationUnavailable):
             raise
         except Exception as e:  # сеть/JSON
             last = e

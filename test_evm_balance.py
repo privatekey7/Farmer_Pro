@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.core.models import ProxyConfig, Result, ResultStatus, RunContext
 from app.integrations import balance_verifier as verifier, polymarket_client as polymarket
+from app.integrations.http_pool import DestinationUnavailable
 from app.integrations.proxy_utils import ProxyRotator
 from app.modules import evm_balance_checker as evm
 
@@ -38,7 +39,7 @@ class PolymarketTest(unittest.TestCase):
         ])
         base = "https://data-api.polymarket.com/v2"
         self.assertEqual(get.call_args_list, [
-            call(base + path, PROXY.to_url(), params={"user": wallet, **params}, timeout=8)
+            call(base + path, PROXY.to_url(), params={"user": wallet, **params}, timeout=polymarket.APPCHAIN_TIMEOUT)
             for path, params in [("/value", {}), ("/positions", {}), ("/positions", {"cursor": "second"})]
         ])
 
@@ -90,6 +91,50 @@ class VerificationTest(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_partial_balance_excludes_unavailable_rpc_and_appchain_and_rabby_aggregate(self):
+        client = Mock()
+        client.get_total_balance.return_value = {"total_usd_value": 9999, "chain_list": []}
+        client.get_cache_token_list.return_value = [
+            {"symbol": "ETH", "chain": "dbk", "id": "dbk", "amount": 1, "price": 2000},
+            {"symbol": "USDC", "chain": "base", "id": "0x1", "amount": 3, "price": 1},
+        ]
+        client.get_complex_app_list.return_value = []
+        client.get_complex_protocol_list.return_value = []
+        client.get_simple_protocol_list.return_value = []
+
+        def verify(token, *_args, **_kwargs):
+            if token["chain"] == "dbk":
+                raise verifier.OnchainCheckFailed("RPC chain_id=20240603: proxy CONNECT 403")
+            return 3
+
+        proxies = [PROXY, ProxyConfig("second.example", 8080)]
+        with patch.object(verifier, "RabbyClient", return_value=client), \
+                patch.object(verifier, "_chain_map", return_value={}), \
+                patch.object(verifier, "_onchain_verify_token", side_effect=verify), \
+                patch.object(verifier, "_appchain_positions", return_value={
+                    "polymarket": DestinationUnavailable("data-api.polymarket.com: TLS failure"),
+                    "hyperliquid": {"total_usd": 4},
+                }):
+            result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies), allow_partial=True)
+        self.assertEqual(result["total_usd"], 7)
+        self.assertFalse(result["aggregate_agrees"])
+        self.assertEqual(result["status"], "UNVERIFIED")
+        self.assertTrue(result["corroborated"])
+        self.assertEqual(set(result["skipped_sources"]), {"dbk token RPC", "polymarket"})
+        self.assertEqual([t["chain"] for t in result["tokens_data"]], ["base"])
+        self.assertIn("polymarket", evm._to_result(result).data["detail"])
+
+    def test_partial_snapshot_cannot_corroborate_full_balance(self):
+        proxies = [PROXY, ProxyConfig("second.example", 8080)]
+
+        def fetch(address, url, *_args, **_kwargs):
+            return {"address": address, "total_usd": 3,
+                    "skipped_sources": {} if url == PROXY.to_url() else {"polymarket": "TLS failure"}}
+
+        with patch.object(verifier, "_fetch_snapshot", side_effect=fetch):
+            result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies), allow_partial=True)
+        self.assertEqual(result["status"], "UNVERIFIED")
+
 
 class EvmProgressTest(unittest.IsolatedAsyncioTestCase):
     async def test_245_wallets_report_progress_before_first_wallet_finishes(self):
@@ -115,7 +160,7 @@ class EvmProgressTest(unittest.IsolatedAsyncioTestCase):
                 first = await asyncio.wait_for(results.__anext__(), timeout=3)
                 self.assertNotEqual(first.item, wallets[0])
                 self.assertEqual(logger.info.call_args_list[:2], [
-                    call("Checking 245 EVM wallets with 6 distinct proxies (2 wallets at a time)…"),
+                    call("Checking 245 EVM wallets with 6 distinct proxies (3 wallets at a time)…"),
                     call("EVM wallets checked: 1/245"),
                 ])
                 release.set()
