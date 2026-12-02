@@ -22,7 +22,8 @@ PIXELSCAN_HEADERS = {
 async def check_quality(proxy: ProxyConfig) -> dict:
     """
     GET pixelscan.net через прокси.
-    Возвращает {"quality": "high"/"medium"/"low"/"unknown", "latency_ms": int}.
+    Возвращает качество и задержку; если Pixelscan не отдал данные,
+    качество остаётся unknown, но подключение через прокси состоялось.
     Бросает исключение при недоступности прокси.
     """
     async with build_client(proxy, timeout=TIMEOUT) as client:
@@ -31,8 +32,9 @@ async def check_quality(proxy: ProxyConfig) -> dict:
         resp = await asyncio.wait_for(
             client.get(PIXELSCAN_URL, headers=PIXELSCAN_HEADERS), TOTAL_TIMEOUT
         )
-        resp.raise_for_status()
         latency_ms = round((time.monotonic() - t0) * 1000)
+        if not resp.is_success:
+            return {"quality": "unknown", "latency_ms": latency_ms, "detail": f"Pixelscan HTTP {resp.status_code}"}
         try:
             data = resp.json()
             quality = data.get("quality", "unknown")
