@@ -2,6 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+from urllib.parse import quote
 
 
 class ResultStatus(Enum):
@@ -17,13 +18,15 @@ class ProxyConfig:
     port: int
     user: str | None = None
     password: str | None = None
-    protocol: str = "http"  # "http" | "socks5"
+    protocol: str = "http"
 
     def to_url(self) -> str:
         """Возвращает прокси URL для httpx."""
-        if self.user and self.password:
-            return f"{self.protocol}://{self.user}:{self.password}@{self.host}:{self.port}"
-        return f"{self.protocol}://{self.host}:{self.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        if self.user is not None and self.password is not None:
+            auth = f"{quote(self.user, safe='')}:{quote(self.password, safe='')}"
+            return f"{self.protocol}://{auth}@{host}:{self.port}"
+        return f"{self.protocol}://{host}:{self.port}"
 
 
 @dataclass

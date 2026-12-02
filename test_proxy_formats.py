@@ -1,0 +1,154 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from unittest.mock import patch
+
+import httpx
+import requests
+from PySide6.QtWidgets import QApplication, QHeaderView
+
+from app.core.exceptions import ParseError
+from app.core.models import ProxyConfig, Result, ResultStatus
+from app.integrations import http_pool
+from app.integrations.hyperliquid_client import _post
+from app.modules.proxy_checker import ProxyCheckerModule
+from app.storage.parsers import _parse_proxy_line, parse_proxies
+from app.ui.results_table import ResultsTable
+
+
+class ProxyFormatTest(unittest.TestCase):
+    def test_auth_layouts_and_protocols(self):
+        host, port = "proxy.example", 8080
+        user = "sample_account-country-any.ipv4=true-sid-012345-filter-medium"
+        password = "p@ss:word"
+        for scheme in ("", "http", "https", "socks5", "socks5h"):
+            prefix = f"{scheme}://" if scheme else ""
+            protocol = scheme or "http"
+            with self.subTest(scheme=scheme):
+                self.assertEqual(_parse_proxy_line(prefix + f"{host}:{port}"),
+                                 ProxyConfig(host, port, protocol=protocol))
+            for line in (f"{host}:{port}:{user}:{password}", f"{user}:{password}:{host}:{port}",
+                         f"{user}:{password}@{host}:{port}", f"{host}:{port}@{user}:{password}"):
+                with self.subTest(scheme=scheme, line=line):
+                    self.assertEqual(_parse_proxy_line(prefix + line),
+                                     ProxyConfig(host, port, user, password, protocol))
+
+    def test_ipv6_port_bounds_and_url_escaping(self):
+        for line in ("HTTPS://user:p%40ss%3Aword@[2001:db8::1]:65535",
+                     "https://[2001:db8::1]:65535:user:p@ss:word",
+                     "https://user:p@ss:word:[2001:db8::1]:65535"):
+            with self.subTest(line=line):
+                proxy = _parse_proxy_line(line)
+                self.assertEqual(proxy.host, "2001:db8::1")
+                self.assertEqual(proxy.password, "p@ss:word")
+                self.assertEqual(proxy.to_url(), "https://user:p%40ss%3Aword@[2001:db8::1]:65535")
+                self.assertEqual(httpx.Proxy(proxy.to_url()).auth, ("user", "p@ss:word"))
+        self.assertEqual(_parse_proxy_line("127.0.0.1 : 1").port, 1)
+
+    def test_rejects_invalid_or_ambiguous_lines(self):
+        for value in ("proxy.example:0", "proxy.example:65536", "1234.0.0.1:80",
+                      "first.example:123:second.example:456", "[not-ipv6]:80",
+                      "ftp://proxy.example:8080", "proxy.example:8080/path"):
+            with self.subTest(value=value), self.assertRaises(ParseError):
+                _parse_proxy_line(value)
+        with self.assertRaisesRegex(ParseError, "SOCKS4 is not supported"):
+            _parse_proxy_line("socks4://proxy.example:1080")
+
+    def test_import_skips_comments_and_reports_bad_rows_without_credentials(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "proxies.txt"
+            path.write_text("  # comment\n\n proxy.example:8080 \n"
+                            "socks4://username:private-password@proxy.example:1080\n"
+                            "https://proxy.example:443\n", encoding="utf-8-sig")
+            with self.assertLogs("app.storage.parsers", level="WARNING") as log:
+                proxies, rejected = parse_proxies(str(path))
+        self.assertEqual([p.protocol for p in proxies], ["http", "https"])
+        self.assertEqual(rejected, 1)
+        self.assertIn("line 4: SOCKS4 is not supported", log.output[0])
+        self.assertNotIn("private-password", log.output[0])
+
+
+class ProxyTransportTest(unittest.TestCase):
+    def test_socks_proxy_auth_over_httpx_requests_and_curl(self):
+        from socketserver import StreamRequestHandler, TCPServer
+
+        handshakes = []
+
+        class SocksProxy(StreamRequestHandler):
+            def handle(self):
+                _, count = self.rfile.read(2)
+                self.rfile.read(count)
+                self.wfile.write(b"\x05\x02")
+                _, size = self.rfile.read(2)
+                username = self.rfile.read(size)
+                size = self.rfile.read(1)[0]
+                password = self.rfile.read(size)
+                handshakes.append((username, password))
+                self.wfile.write(b"\x01\x00")
+                _, _, _, address_type = self.rfile.read(4)
+                size = 4 if address_type == 1 else 16 if address_type == 4 else self.rfile.read(1)[0]
+                self.rfile.read(size + 2)
+                self.wfile.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+                while self.rfile.readline() not in (b"", b"\r\n"):
+                    pass
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+        with TCPServer(("127.0.0.1", 0), SocksProxy) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                port = server.server_address[1]
+                with patch.dict("os.environ", {"NO_PROXY": "", "no_proxy": ""}):
+                    for scheme in ("socks5", "socks5h"):
+                        proxy = _parse_proxy_line(f"{scheme}://127.0.0.1:{port}:test-user:p@ss:word").to_url()
+                        target = "http://127.0.0.1:1234/"
+                        with httpx.Client(proxy=proxy, trust_env=False, timeout=3) as client:
+                            self.assertEqual(client.get(target).status_code, 200)
+                        with requests.Session() as client:
+                            client.trust_env = False
+                            self.assertEqual(client.get(target, proxies={"http": proxy}, timeout=3).status_code, 200)
+                        self.assertEqual(http_pool.get(target, proxy, timeout=3).status_code, 200)
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(handshakes, [(b"test-user", b"p@ss:word")] * 6)
+
+    def test_hyperliquid_does_not_retry_a_single_connect_407(self):
+        connects = []
+
+        class Reject(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                connects.append(self.path)
+                self.send_error(407)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Reject) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                proxy = ProxyConfig("127.0.0.1", server.server_port).to_url()
+                with patch.dict("os.environ", {"NO_PROXY": "", "no_proxy": ""}):
+                    with self.assertRaises(http_pool.ProxyDead):
+                        _post({"type": "spotMetaAndAssetCtxs"}, proxy)
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(connects, ["api.hyperliquid.xyz:443"])
+
+
+class ProxyDetailsTest(unittest.TestCase):
+    def test_full_detail_is_in_a_resizable_cells_tooltip(self):
+        app = QApplication.instance() or QApplication([])
+        module = ProxyCheckerModule()
+        table = ResultsTable()
+        table.resize(1360, 400)
+        table.set_schema(module.column_schema())
+        detail = "Proxy authentication required (HTTP 407)"
+        table.add_row(Result("proxy.example", ResultStatus.ERROR, data={"detail": detail}))
+        column = table._columns.index("detail")
+        self.assertEqual(table._table.item(0, column).toolTip(), detail)
+        self.assertEqual(table._table.horizontalHeader().sectionResizeMode(column), QHeaderView.Interactive)
