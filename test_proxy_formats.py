@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import requests
@@ -175,6 +175,26 @@ class ProxyTransportTest(unittest.TestCase):
                 server.shutdown()
                 worker.join()
         self.assertEqual(connects, ["blocked.example:443"])
+
+    def test_blocked_destination_cache_is_per_host_and_proxy(self):
+        from contextlib import contextmanager
+
+        send = Mock(side_effect=[
+            OSError("CONNECT tunnel failed, response 403"), "other host", "other proxy",
+        ])
+
+        @contextmanager
+        def session(_proxy):
+            yield Mock(request=send)
+
+        with patch.object(http_pool, "session", side_effect=session), patch.object(http_pool, "_BLOCKED", {}):
+            with self.assertRaisesRegex(http_pool.DestinationUnavailable, "CONNECT 403"):
+                http_pool.get("https://one.example/a", "proxy1")
+            with self.assertRaisesRegex(http_pool.DestinationUnavailable, "CONNECT 403"):
+                http_pool.get("https://one.example/b", "proxy1")
+            self.assertEqual(http_pool.get("https://two.example", "proxy1"), "other host")
+            self.assertEqual(http_pool.get("https://one.example", "proxy2"), "other proxy")
+        self.assertEqual(send.call_count, 3)
 
 
 class ProxyDetailsTest(unittest.TestCase):

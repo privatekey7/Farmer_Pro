@@ -36,7 +36,7 @@ from typing import Any
 
 from app.core import diskcache
 from app.core.parallel import Memo, run_parallel, unwrap
-from app.integrations.http_pool import ProxyDead
+from app.integrations.http_pool import DestinationUnavailable, ProxyDead
 from app.integrations.proxy_utils import ProxyRotator
 from app.integrations.rabby_client import RabbyClient
 
@@ -141,7 +141,7 @@ class OnchainCheckFailed(RuntimeError):
 
 
 def _onchain_verify_token(token: dict, address: str, chain_map: dict[str, dict[str, Any]],
-                          proxy: str | None = None) -> float:
+                          proxy: str | None = None, *, fast: bool = False) -> float:
     """Количество токена по данным сети. Бросает OnchainCheckFailed. Тесты подменяют."""
     from app.integrations import onchain
 
@@ -156,7 +156,8 @@ def _onchain_verify_token(token: dict, address: str, chain_map: dict[str, dict[s
     except (TypeError, ValueError):
         decimals = 18
     try:
-        return onchain.token_amount(info["evm"], token_id, address, decimals, is_native, proxy)
+        return onchain.token_amount(info["evm"], token_id, address, decimals, is_native, proxy,
+                                    rounds=1 if fast else onchain.ONCHAIN_ROUNDS)
     except onchain.OnchainUnavailable as e:
         raise OnchainCheckFailed(str(e))
 
@@ -168,7 +169,8 @@ def _token_key(t: dict) -> tuple[str, str]:
 
 def _verify_tokens(tokens: list[dict], address: str, chain_map: dict[str, dict[str, Any]],
                    notes: list[str], require: bool, proxy: str | None = None,
-                   memo: Memo | None = None, stats: dict[str, Any] | None = None) -> list[dict]:
+                   memo: Memo | None = None, stats: dict[str, Any] | None = None,
+                   skipped: dict[str, str] | None = None) -> list[dict]:
     """On-chain проверка токенов с оценкой ≥ ONCHAIN_MIN_USD (все токены — параллельно).
 
     Фантом (on-chain 0) отбрасывается, расхождение количества исправляется по
@@ -187,7 +189,8 @@ def _verify_tokens(tokens: list[dict], address: str, chain_map: dict[str, dict[s
 
     def check(t: dict) -> Any:
         return lambda: memo.get(("onchain",) + _token_key(t),
-                                lambda: _onchain_verify_token(t, address, chain_map, proxy))
+                                lambda: _onchain_verify_token(t, address, chain_map, proxy,
+                                                              fast=skipped is not None))
 
     amounts = run_parallel({i: check(t) for i, t in todo})
     out: list[dict] = []
@@ -200,6 +203,9 @@ def _verify_tokens(tokens: list[dict], address: str, chain_map: dict[str, dict[s
         label = f"{t.get('symbol', '?')}@{t.get('chain', '?')}"
         onchain_amount = amounts[i]
         if isinstance(onchain_amount, OnchainCheckFailed):
+            if skipped is not None:
+                skipped[f"{t.get('chain', '?')} token RPC"] = str(onchain_amount)
+                continue
             raise OnchainCheckFailed(f"{label} ${value:.2f}: {onchain_amount}")
         onchain_amount = unwrap(onchain_amount)
         amount = float(t.get("amount") or 0)
@@ -307,7 +313,8 @@ def _accept_evm_positions(client: Any, address: str, proxy: str | None, shared: 
                           chain_map: dict[str, dict[str, Any]],
                           evm_positions: dict[tuple[str, str, str], float],
                           notes: list[str], protocols_usd: float, protocols_data: list[dict],
-                          unverified_usd: float, confirmed_keys: set) -> tuple[float, list[dict], float, bool]:
+                          unverified_usd: float, confirmed_keys: set,
+                          skipped: dict[str, str] | None = None) -> tuple[float, list[dict], float, bool]:
     """Шаг 3b выборки (см. _fetch_snapshot): проверка EVM-позиций протоколов.
 
     Подтверждённые позиции ≥ PROTOCOL_CONFIRM_MIN_USD попадают в confirmed_keys: выборка,
@@ -316,12 +323,16 @@ def _accept_evm_positions(client: Any, address: str, proxy: str | None, shared: 
     """
     pos_chains = sorted({ch for _, _, ch in evm_positions})
     active = run_parallel({ch: (lambda ch=ch: shared.get(("nonce", ch), lambda: _chain_active(
-        address, ch, chain_map, proxy))) for ch in pos_chains})
+        address, ch, chain_map, proxy, fast=skipped is not None))) for ch in pos_chains})
     rejected: dict[tuple[str, str, str], str] = {}
     for ch in pos_chains:
         # Агрегат Rabby здесь не используется: через прокси он часто чужой и
         # отклонял настоящие позиции (а фейк с заражённым агрегатом пропускал).
-        reason = "кошелёк не делал транзакций в этой сети" if unwrap_or_none(active[ch]) is False else ""
+        activity = unwrap_or_none(active[ch])
+        reason = "кошелёк не делал транзакций в этой сети" if activity is False else ""
+        if activity is None and skipped is not None:
+            reason = "RPC activity could not be verified"
+            skipped[f"{ch} DeFi RPC"] = reason
         if reason:
             for key in evm_positions:
                 if key[2] == ch:
@@ -337,7 +348,13 @@ def _accept_evm_positions(client: Any, address: str, proxy: str | None, shared: 
     answers = run_parallel({pid: (lambda pid=pid: client.get_protocol(address, pid)) for pid in to_confirm})
     confirmed: dict[tuple[str, str], float] = {}
     for pid in to_confirm:
-        proto = unwrap(answers[pid])  # сбой запроса → выборка повторится
+        if isinstance(answers[pid], Exception) and skipped is not None:
+            skipped[f"Rabby protocol {pid}"] = _source_error(answers[pid])
+            for key in evm_positions:
+                if key[0] == pid:
+                    rejected.setdefault(key, "protocol could not be corroborated")
+            continue
+        proto = unwrap(answers[pid])
         for item in proto.get("portfolio_item_list") or []:
             ch = _item_chain(item)
             if ch:
@@ -362,7 +379,8 @@ def _accept_evm_positions(client: Any, address: str, proxy: str | None, shared: 
     # проверенные (крупнейшие) позиции подтвердились, список свой и хвост
     # (мелочь и то, что не влезло в лимит запросов) принимается.
     for key in evm_positions:
-        if key not in rejected and key[0] not in to_confirm and list_foreign:
+        if key not in rejected and key[0] not in to_confirm and (
+                list_foreign or (skipped is not None and any(isinstance(a, Exception) for a in answers.values()))):
             rejected[key] = "список протоколов Rabby признан чужим"
 
     for (pid, name, ch), v in evm_positions.items():
@@ -383,7 +401,7 @@ def unwrap_or_none(v: Any) -> Any:
 
 
 def _chain_active(address: str, chain: str, chain_map: dict[str, dict[str, Any]],
-                  proxy: str | None) -> bool | None:
+                  proxy: str | None, *, fast: bool = False) -> bool | None:
     """Отправлял ли адрес транзакции в сети (nonce > 0). None — сеть не
     определена или RPC недоступен (тогда решает только сверка с агрегатом)."""
     from app.integrations import onchain
@@ -392,7 +410,8 @@ def _chain_active(address: str, chain: str, chain_map: dict[str, dict[str, Any]]
     if not evm:
         return None
     try:
-        nonce = onchain._hex_to_int(onchain.call(evm, "eth_getTransactionCount", [address.lower(), "latest"], proxy))
+        nonce = onchain._hex_to_int(onchain.call(evm, "eth_getTransactionCount", [address.lower(), "latest"], proxy,
+                                                 rounds=1 if fast else onchain.ONCHAIN_ROUNDS))
     except Exception:  # noqa: BLE001
         return None
     return nonce > 0
@@ -447,20 +466,24 @@ def _build_tokens_data(tokens: list[dict]) -> list[dict]:
     return out
 
 
-def _appchain_positions(address: str, proxy: str | None) -> dict[str, dict[str, Any]]:
-    """Позиции адреса на app-chain через нативные API (все три — параллельно).
-
-    Любая ошибка API → исключение (fail-closed): выборка повторяется целиком.
-    Тесты подменяют эту функцию.
-    """
+def _appchain_positions(address: str, proxy: str | None, shared: Memo) -> dict[str, Any]:
     from app.integrations import hyperliquid_client, lighter_client, polymarket_client
 
-    r = run_parallel({
-        "hyperliquid": lambda: hyperliquid_client.get_positions(address, proxy),
-        "lighter": lambda: lighter_client.get_positions(address, proxy),
-        "polymarket": lambda: polymarket_client.get_positions(address, proxy),
+    return run_parallel({
+        name: (lambda name=name, source=source: shared.get(
+            ("native", name), lambda: source.get_positions(address, proxy)))
+        for name, source in (("hyperliquid", hyperliquid_client), ("lighter", lighter_client),
+                             ("polymarket", polymarket_client))
     })
-    return {k: unwrap(v) for k, v in r.items()}
+
+
+def _source_error(error: Exception) -> str:
+    if isinstance(error, DestinationUnavailable):
+        return str(error)
+    response = getattr(error, "response", None)
+    if response is not None:
+        return f"HTTP {response.status_code}"
+    return type(error).__name__
 
 
 def _aggregate_optional(err: Exception) -> bool:
@@ -473,7 +496,7 @@ def _aggregate_optional(err: Exception) -> bool:
 # ---------------------------------------------------------------- выборка
 
 def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
-                    with_positions: bool = True) -> dict[str, Any]:
+                    with_positions: bool = True, *, allow_partial: bool = False) -> dict[str, Any]:
     """Одна выборка баланса кошелька.
 
     total_usd = tokens_usd + protocols_usd, где protocols_usd — только
@@ -487,6 +510,7 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     shared = shared if shared is not None else Memo()
     client = RabbyClient(proxy=proxy)
     notes: list[str] = []
+    skipped: dict[str, str] = {}
 
     # 1) Все независимые запросы — одновременно.
     calls: dict[str, Any] = {
@@ -498,9 +522,10 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
         calls["apps"] = lambda: client.get_complex_app_list(address)
         calls["protocols"] = lambda: client.get_complex_protocol_list(address)
         calls["simple"] = lambda: client.get_simple_protocol_list(address)
-        calls["native"] = lambda: shared.get("native", lambda: _appchain_positions(address, proxy))
+        calls["native"] = lambda: _appchain_positions(address, proxy, shared)
     r = run_parallel(calls)
-    dead = next((v for v in r.values() if isinstance(v, ProxyDead)), None)
+    dead = next((v for k, v in r.items() if isinstance(v, ProxyDead)
+                 and (not allow_partial or k == "tokens")), None)
     if dead:
         raise dead  # прокси мёртв — фолбэки через него бессмысленны
 
@@ -508,9 +533,9 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     aggregate_usd: float | None = None
     agg: dict = {}
     if isinstance(r["agg"], Exception):
-        if not _aggregate_optional(r["agg"]):
+        if not allow_partial and not _aggregate_optional(r["agg"]):
             raise r["agg"]
-        notes.append(f"агрегат Rabby недоступен ({str(r['agg'])[:40]}) — контроль по агрегату пропущен")
+        notes.append(f"агрегат Rabby недоступен ({_source_error(r['agg'])}) — контроль по агрегату пропущен")
     else:
         agg = r["agg"] or {}
         aggregate_usd = float(agg.get("total_usd_value") or 0.0)
@@ -525,16 +550,37 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
         if _is_rate_limited(r["tokens"]):
             raise r["tokens"]
         nonzero_chains = [c for c, v in agg_chains.items() if v > 0]
-        if not nonzero_chains and not agg:
+        if not nonzero_chains and (not agg or allow_partial):
             raise r["tokens"]
         per_chain = run_parallel({c: (lambda c=c: client.get_token_list(address, chain_id=c))
                                   for c in nonzero_chains})
-        tokens = [t for c in nonzero_chains for t in unwrap(per_chain[c])]
+        if allow_partial and all(isinstance(answer, Exception) for answer in per_chain.values()):
+            raise r["tokens"]
+        tokens = []
+        for chain in nonzero_chains:
+            answer = per_chain[chain]
+            if allow_partial and isinstance(answer, Exception):
+                skipped[f"{chain} Rabby token list"] = _source_error(answer)
+            else:
+                tokens.extend(unwrap(answer))
     else:
         tokens = r["tokens"]
     tokens = [t for t in tokens if _token_ok(t)]
-    portfolio = _merge_portfolio(unwrap(r["apps"]), unwrap(r["protocols"])) if with_positions else []
-    native = unwrap(r["native"]) if with_positions else {}
+    portfolio = []
+    native = {}
+    simple = []
+    if with_positions:
+        failed_portfolio = [k for k in ("apps", "protocols", "simple") if isinstance(r[k], Exception)]
+        if failed_portfolio and allow_partial:
+            skipped.update({f"Rabby {k}": _source_error(r[k]) for k in failed_portfolio})
+        else:
+            portfolio = _merge_portfolio(unwrap(r["apps"]), unwrap(r["protocols"]))
+            simple = unwrap(r["simple"])
+        for key, value in unwrap(r["native"]).items():
+            if allow_partial and isinstance(value, Exception):
+                skipped[key] = _source_error(value)
+            else:
+                native[key] = unwrap(value)
     chain_map = r["chain_map"] or {}
 
     # 3) Протоколы. EVM-позиции (есть chain у токенов) — пересчёт по asset_token_list.
@@ -592,7 +638,8 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     rabby_tokens_usd = sum(_token_value(t) for t in raw_tokens)
     stats: dict[str, Any] = {"rejected_usd": 0.0, "confirmed": set()}
     stage["verify"] = lambda: _verify_tokens(raw_tokens, address, chain_map, notes, require=False,
-                                             proxy=proxy, memo=shared, stats=stats)
+                                             proxy=proxy, memo=shared, stats=stats,
+                                             skipped=skipped if allow_partial else None)
     fresh = run_parallel(stage)
     tokens = unwrap(fresh.pop("verify"))
 
@@ -604,17 +651,23 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     have = {_token_key(t) for t in tokens}
     candidates: dict[str, list[dict]] = {}
     for chain in refetch:
-        candidates[chain] = [t for t in unwrap(fresh[("fresh", chain)])
+        answer = fresh[("fresh", chain)]
+        if allow_partial and isinstance(answer, Exception):
+            skipped[f"{chain} Rabby token refresh"] = _source_error(answer)
+            continue
+        candidates[chain] = [t for t in unwrap(answer)
                              if _token_ok(t) and _token_key(t) not in have]
     chain_notes: dict[str, list[str]] = {c: [] for c in candidates}
     chain_stats: dict[str, dict[str, Any]] = {c: {} for c in candidates}
     confirmed = run_parallel({
         c: (lambda c=c: _verify_tokens(candidates[c], address, chain_map, chain_notes[c], require=True,
-                                       proxy=proxy, memo=shared, stats=chain_stats[c]))
+                                       proxy=proxy, memo=shared, stats=chain_stats[c],
+                                       skipped=chain_stats[c].setdefault("skipped", {}) if allow_partial else None))
         for c in refetch if candidates[c]
     })
     for st in chain_stats.values():
         stats["confirmed"] |= st.get("confirmed", set())
+        skipped.update(st.get("skipped", {}))
     by_chain = _by_chain(tokens)
     phantom_chains: dict[str, float] = {}
     for chain in refetch:
@@ -646,13 +699,13 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     if evm_positions:
         protocols_usd, protocols_data, unverified_usd, protocols_foreign = _accept_evm_positions(
             client, address, proxy, shared, chain_map, evm_positions, notes, protocols_usd, protocols_data, unverified_usd,
-            stats["confirmed"])
+            stats["confirmed"], skipped if allow_partial else None)
     # Полнота: протокол из независимого simple_protocol_list, которого нет в
     # complex_protocol_list, — complex пришёл чужим/пустым при своих токенах.
     if with_positions:
         have = {pid for pid, _, _ in evm_positions}
         missing = sorted(
-            str(p.get("id")) for p in unwrap(r["simple"]) or []
+            str(p.get("id")) for p in simple or []
             if isinstance(p, dict) and str(p.get("chain") or "") in chain_map
             and str(p.get("id")) not in APPCHAIN_NATIVE and str(p.get("id")) not in have
             and float(p.get("net_usd_value") or 0) >= PROTOCOL_CONFIRM_MIN_USD)
@@ -671,7 +724,7 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
         native_total = {k: float((v or {}).get("total_usd") or 0.0) for k, v in native.items()}
         for app_id, claimed in claimed_appchain.items():
             nat = APPCHAIN_NATIVE.get(app_id)
-            if nat and not _close(claimed, native_total.get(nat, 0.0)):
+            if nat in native_total and not _close(claimed, native_total[nat]):
                 notes.append(f"Rabby приписывает {app_id} ${claimed:.2f}, нативный API даёт "
                              f"${native_total.get(nat, 0.0):.2f} — данные Rabby отклонены")
     for app_id, claimed in unverified_apps.items():
@@ -704,6 +757,7 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
         "protocols_data": protocols_data,
         "proxy": proxy,
         "notes": notes,
+        "skipped_sources": skipped,
         "onchain_rejected_usd": round(stats["rejected_usd"], 2),
         "_rabby_tokens_usd": rabby_tokens_usd,
         "_confirmed": frozenset(stats["confirmed"]),
@@ -740,7 +794,8 @@ def _eligible(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [s for s in clean if known <= s.get("_confirmed", frozenset())]
 
 
-def _finalize(chosen: dict[str, Any], snapshots: list[dict[str, Any]], corroborated: bool) -> dict[str, Any]:
+def _finalize(chosen: dict[str, Any], snapshots: list[dict[str, Any]], corroborated: bool,
+              *, full_coverage: bool = True) -> dict[str, Any]:
     """Сводит примечания всех выборок в выбранный результат и ставит статус."""
     notes: list[str] = []
     for s in snapshots:
@@ -758,9 +813,14 @@ def _finalize(chosen: dict[str, Any], snapshots: list[dict[str, Any]], corrobora
     chosen["notes"] = notes
     chosen["snapshots"] = len(snapshots)
     chosen["corroborated"] = corroborated
-    if corroborated:
+    if corroborated and full_coverage and not chosen.get("skipped_sources"):
         chosen["status"] = "OK"
         chosen["error"] = ""
+    elif corroborated:
+        chosen["status"] = "UNVERIFIED"
+        skipped = sorted(chosen.get("skipped_sources", {}))
+        chosen["error"] = ("Partial balance; skipped sources: " + ", ".join(skipped)
+                           if skipped else "Full balance was not independently corroborated")
     else:
         values = sorted(round(s["total_usd"], 2) for s in snapshots)
         chosen["status"] = "UNVERIFIED"
@@ -773,7 +833,8 @@ def _error_result(address: str, err_msg: str) -> dict[str, Any]:
 
 
 def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Event | None = None,
-                 with_positions: bool = True, *, timeout: float | None = None) -> dict[str, Any]:
+                 with_positions: bool = True, *, timeout: float | None = None,
+                 allow_partial: bool = False) -> dict[str, Any]:
     """Проверяет баланс одного кошелька с защитой от «фантомных» балансов.
 
     CORROBORATION_MIN_AGREE выборок запускаются одновременно через разные
@@ -786,8 +847,8 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
       * "ERROR"      — ни одной успешной выборки (поле error).
     """
     need = max(1, CORROBORATION_MIN_AGREE)
-    max_fetches = max(1, CORROBORATION_MAX_FETCHES)
-    max_attempts = max(RETRY_ATTEMPTS, max_fetches * 3)
+    max_fetches = 4 if allow_partial else max(1, CORROBORATION_MAX_FETCHES)
+    max_attempts = max_fetches if allow_partial else max(RETRY_ATTEMPTS, max_fetches * 3)
 
     if rotator.is_empty():
         return _error_result(address, "Нет доступных прокси")
@@ -814,6 +875,8 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
     def run_snapshot(proxy: str, shared: Memo, delay: float) -> dict[str, Any]:
         if delay > 0:
             time.sleep(delay)
+        if allow_partial:
+            return _fetch_snapshot(address, proxy, shared, with_positions, allow_partial=True)
         return _fetch_snapshot(address, proxy, shared, with_positions)
 
     def launch(delay: float = 0.0) -> bool:
@@ -878,9 +941,14 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
                     retry_after = max(retry_after, RETRY_PROXY_BACKOFF_SEC)
                     logger.debug("[%s] snapshot failed via %s: %s", address[:10], proxy.split("@")[-1], str(e)[:120])
 
-            cluster = _largest_agreeing_cluster(_eligible(snapshots))
+            eligible = _eligible(snapshots)
+            complete = _largest_agreeing_cluster([s for s in eligible if not s.get("skipped_sources")])
+            if len(complete) >= need:
+                result = _finalize(_rep(complete), snapshots, corroborated=True)
+                break
+            cluster = _largest_agreeing_cluster(eligible)
             if len(cluster) >= need:
-                result = _finalize(_rep(cluster), snapshots, corroborated=True)
+                result = _finalize(_rep(cluster), snapshots, corroborated=True, full_coverage=False)
                 break
             top_up(retry_after)
 
@@ -893,6 +961,8 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
             return _error_result(address, str(last_error) if last_error else "No available proxies (all on cooldown)")
         for n in result["notes"]:
             logger.info("[%s] %s", address[:10], n)
+        for source, reason in result.get("skipped_sources", {}).items():
+            logger.info("[%s] Skipped %s: %s", address[:10], source, reason)
         return result
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
