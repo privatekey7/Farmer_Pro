@@ -36,9 +36,9 @@ from typing import Any
 
 from app.core import diskcache
 from app.core.parallel import Memo, run_parallel, unwrap
-from app.integrations.http_pool import DestinationUnavailable, ProxyDead
+from app.integrations.http_pool import DestinationUnavailable, ProxyDead, retry_after as http_retry_after
 from app.integrations.proxy_utils import ProxyRotator
-from app.integrations.rabby_client import RabbyClient
+from app.integrations.rabby_client import RabbyClient, RabbyThrottle
 
 logger = logging.getLogger(__name__)
 
@@ -478,12 +478,31 @@ def _appchain_positions(address: str, proxy: str | None, shared: Memo) -> dict[s
 
 
 def _source_error(error: Exception) -> str:
-    if isinstance(error, DestinationUnavailable):
-        return str(error)
-    response = getattr(error, "response", None)
-    if response is not None:
-        return f"HTTP {response.status_code}"
+    for cause in _error_chain(error):
+        if isinstance(cause, DestinationUnavailable):
+            return str(cause)
+        if isinstance(cause, ProxyDead):
+            return "Proxy authentication failed (CONNECT 407)"
+        status = getattr(getattr(cause, "response", None), "status_code", 0)
+        if status:
+            return f"HTTP {status}"
+        code = getattr(cause, "code", None)
+        if isinstance(code, int) and code:
+            return f"{type(cause).__name__} (curl {code}; no HTTP response)"
+        if isinstance(cause, TimeoutError):
+            return str(cause) or "Request timed out"
     return type(error).__name__
+
+
+def _error_chain(error: BaseException | None):
+    while error is not None:
+        yield error
+        error = error.__cause__
+
+
+class RabbyTokenListError(RuntimeError):
+    def __init__(self, error: Exception):
+        super().__init__(f"Rabby token list: {_source_error(error)}")
 
 
 def _aggregate_optional(err: Exception) -> bool:
@@ -496,7 +515,9 @@ def _aggregate_optional(err: Exception) -> bool:
 # ---------------------------------------------------------------- выборка
 
 def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
-                    with_positions: bool = True, *, allow_partial: bool = False) -> dict[str, Any]:
+                    with_positions: bool = True, *, allow_partial: bool = False,
+                    rabby_throttle: RabbyThrottle | None = None,
+                    deadline: float = float("inf")) -> dict[str, Any]:
     """Одна выборка баланса кошелька.
 
     total_usd = tokens_usd + protocols_usd, где protocols_usd — только
@@ -508,7 +529,7 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     (DeFi и app-chain не запрашиваются; нужно сборщику токенов).
     """
     shared = shared if shared is not None else Memo()
-    client = RabbyClient(proxy=proxy)
+    client = RabbyClient(proxy=proxy, throttle=rabby_throttle, deadline=deadline)
     notes: list[str] = []
     skipped: dict[str, str] = {}
 
@@ -518,7 +539,7 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
         "tokens": lambda: client.get_cache_token_list(address),
         "chain_map": lambda: _chain_map(client),
     }
-    if with_positions:
+    if with_positions and not allow_partial:
         calls["apps"] = lambda: client.get_complex_app_list(address)
         calls["protocols"] = lambda: client.get_complex_protocol_list(address)
         calls["simple"] = lambda: client.get_simple_protocol_list(address)
@@ -527,6 +548,8 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     dead = next((v for k, v in r.items() if isinstance(v, ProxyDead)
                  and (not allow_partial or k == "tokens")), None)
     if dead:
+        if allow_partial:
+            raise RabbyTokenListError(dead) from dead
         raise dead  # прокси мёртв — фолбэки через него бессмысленны
 
     # Агрегат Rabby — только для контроля и списка сетей.
@@ -535,7 +558,10 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     if isinstance(r["agg"], Exception):
         if not allow_partial and not _aggregate_optional(r["agg"]):
             raise r["agg"]
-        notes.append(f"агрегат Rabby недоступен ({_source_error(r['agg'])}) — контроль по агрегату пропущен")
+        reason = _source_error(r["agg"])
+        if allow_partial:
+            skipped["Rabby aggregate"] = reason
+        notes.append(f"агрегат Rabby недоступен ({reason}) — контроль по агрегату пропущен")
     else:
         agg = r["agg"] or {}
         aggregate_usd = float(agg.get("total_usd_value") or 0.0)
@@ -547,15 +573,19 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     # 2) Токены: все сети одним запросом (cache_token_list); при сбое —
     #    по-сетевой token_list по сетям из агрегата (без агрегата — повтор).
     if isinstance(r["tokens"], Exception):
+        if allow_partial and _is_rate_limited(r["tokens"]):
+            raise RabbyTokenListError(r["tokens"]) from r["tokens"]
         if _is_rate_limited(r["tokens"]):
             raise r["tokens"]
         nonzero_chains = [c for c, v in agg_chains.items() if v > 0]
         if not nonzero_chains and (not agg or allow_partial):
+            if allow_partial:
+                raise RabbyTokenListError(r["tokens"]) from r["tokens"]
             raise r["tokens"]
         per_chain = run_parallel({c: (lambda c=c: client.get_token_list(address, chain_id=c))
                                   for c in nonzero_chains})
         if allow_partial and all(isinstance(answer, Exception) for answer in per_chain.values()):
-            raise r["tokens"]
+            raise RabbyTokenListError(r["tokens"]) from r["tokens"]
         tokens = []
         for chain in nonzero_chains:
             answer = per_chain[chain]
@@ -566,6 +596,13 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     else:
         tokens = r["tokens"]
     tokens = [t for t in tokens if _token_ok(t)]
+    if allow_partial and with_positions:
+        r.update(run_parallel({
+            "apps": lambda: client.get_complex_app_list(address),
+            "protocols": lambda: client.get_complex_protocol_list(address),
+            "simple": lambda: client.get_simple_protocol_list(address),
+            "native": lambda: _appchain_positions(address, proxy, shared),
+        }))
     portfolio = []
     native = {}
     simple = []
@@ -663,7 +700,7 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
         c: (lambda c=c: _verify_tokens(candidates[c], address, chain_map, chain_notes[c], require=True,
                                        proxy=proxy, memo=shared, stats=chain_stats[c],
                                        skipped=chain_stats[c].setdefault("skipped", {}) if allow_partial else None))
-        for c in refetch if candidates[c]
+        for c, candidate_tokens in candidates.items() if candidate_tokens
     })
     for st in chain_stats.values():
         stats["confirmed"] |= st.get("confirmed", set())
@@ -768,8 +805,14 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
 # ---------------------------------------------------------------- кошелёк
 
 def _is_rate_limited(err: Exception) -> bool:
-    s = str(err).lower()
-    return "429" in s or "403" in s or "too many" in s or "forbidden" in s
+    for cause in _error_chain(err):
+        status = getattr(getattr(cause, "response", None), "status_code", None)
+        if status is not None:
+            return status in (403, 429)
+        s = str(cause).lower()
+        if "429" in s or "403" in s or "too many" in s or "forbidden" in s:
+            return True
+    return False
 
 
 def _is_tainted(snap: dict[str, Any]) -> bool:
@@ -834,7 +877,7 @@ def _error_result(address: str, err_msg: str) -> dict[str, Any]:
 
 def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Event | None = None,
                  with_positions: bool = True, *, timeout: float | None = None,
-                 allow_partial: bool = False) -> dict[str, Any]:
+                 allow_partial: bool = False, rabby_throttle: RabbyThrottle | None = None) -> dict[str, Any]:
     """Проверяет баланс одного кошелька с защитой от «фантомных» балансов.
 
     CORROBORATION_MIN_AGREE выборок запускаются одновременно через разные
@@ -876,7 +919,8 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
         if delay > 0:
             time.sleep(delay)
         if allow_partial:
-            return _fetch_snapshot(address, proxy, shared, with_positions, allow_partial=True)
+            return _fetch_snapshot(address, proxy, shared, with_positions, allow_partial=True,
+                                   rabby_throttle=rabby_throttle, deadline=deadline)
         return _fetch_snapshot(address, proxy, shared, with_positions)
 
     def launch(delay: float = 0.0) -> bool:
@@ -893,7 +937,7 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
     def active() -> list[Future]:
         """Выборки в полёте, которые ещё не считаются зависшими."""
         now = time.monotonic()
-        return [f for f in pending if now - started[f] < SNAPSHOT_HEDGE_SEC]
+        return [f for f in pending if allow_partial or now - started[f] < SNAPSHOT_HEDGE_SEC]
 
     def top_up(delay: float = 0.0) -> None:
         """Держит в полёте столько живых выборок, сколько не хватает до согласия."""
@@ -901,18 +945,32 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
         while len(active()) < want and budget_left() and launch(delay):
             pass
 
+    def wait_for_proxy() -> bool:
+        remaining = rotator.cooldown_remaining(attempted)
+        if remaining >= deadline - time.monotonic():
+            return False
+        if stop_event is not None:
+            return not stop_event.wait(min(remaining, 0.5))
+        time.sleep(min(remaining, 0.5))
+        return True
+
     try:
         top_up()
         result: dict[str, Any] | None = None
-        while pending:
+        while pending or (allow_partial and not snapshots and budget_left()):
             if stopped():
                 return _error_result(address, "Stopped")
             now = time.monotonic()
             if now >= deadline:
                 break
+            if not pending:
+                if not wait_for_proxy():
+                    break
+                top_up()
+                continue
             live = active()
             wait_timeout = 0.5
-            if live and budget_left():
+            if live and not allow_partial and budget_left():
                 wait_timeout = max(0.05, min(wait_timeout, min(started[f] + SNAPSHOT_HEDGE_SEC - now for f in live)))
             done, _ = wait(list(pending), timeout=min(wait_timeout, deadline - now), return_when=FIRST_COMPLETED)
             if not done:
@@ -932,14 +990,19 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
                 except Exception as e:  # noqa: BLE001
                     last_error = e
                     err_str = str(e).lower()
-                    if isinstance(e, ProxyDead):
+                    if any(isinstance(cause, ProxyDead) for cause in _error_chain(e)):
                         rotator.cooldown(proxy, float("inf"))
                     elif "timeout" in err_str or "timed out" in err_str:
                         rotator.cooldown(proxy, PROXY_COOLDOWN_TIMEOUT_SEC)
                     elif _is_rate_limited(e):
-                        rotator.cooldown(proxy, PROXY_COOLDOWN_429_SEC)
+                        response = next((c.response for c in _error_chain(e)
+                                         if getattr(getattr(c, "response", None), "status_code", 0) == 429), None)
+                        cooldown = (http_retry_after(response, PROXY_COOLDOWN_429_SEC)
+                                    if response is not None else PROXY_COOLDOWN_429_SEC)
+                        rotator.cooldown(proxy, cooldown)
                     retry_after = max(retry_after, RETRY_PROXY_BACKOFF_SEC)
-                    logger.debug("[%s] snapshot failed via %s: %s", address[:10], proxy.split("@")[-1], str(e)[:120])
+                    logger.debug("[%s] snapshot failed: %s", address[:10],
+                                 str(e) if isinstance(e, RabbyTokenListError) else _source_error(e))
 
             eligible = _eligible(snapshots)
             complete = _largest_agreeing_cluster([s for s in eligible if not s.get("skipped_sources")])
@@ -956,9 +1019,13 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
             cluster = _largest_agreeing_cluster(_eligible(snapshots) or snapshots)
             result = _finalize(_rep(cluster), snapshots, corroborated=False)
         if result is None:
+            if not allow_partial and last_error and time.monotonic() < deadline:
+                return _error_result(address, str(last_error))
+            reason = (str(last_error) if isinstance(last_error, RabbyTokenListError)
+                      else _source_error(last_error) if last_error else "")
             if timeout is not None and time.monotonic() >= deadline:
-                return _error_result(address, f"EVM verification timed out after {timeout:g}s")
-            return _error_result(address, str(last_error) if last_error else "No available proxies (all on cooldown)")
+                reason = f"EVM verification timed out after {timeout:g}s" + (f"; last failure: {reason}" if reason else "")
+            return _error_result(address, reason or "No eligible proxy available (rejected or on cooldown)")
         for n in result["notes"]:
             logger.info("[%s] %s", address[:10], n)
         for source, reason in result.get("skipped_sources", {}).items():

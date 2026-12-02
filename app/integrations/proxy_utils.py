@@ -71,5 +71,11 @@ class ProxyRotator:
         with self._lock:
             return all(self._cooldown_until.get(p.to_url(), 0.0) == inf for p in self._proxies)
 
+    def cooldown_remaining(self, exclude: AbstractSet[str]) -> float:
+        with self._lock:
+            earliest = min((self._cooldown_until.get(p.to_url(), 0.0)
+                            for p in self._proxies if p.to_url() not in exclude), default=inf)
+            return max(0.0, earliest - time.monotonic())
+
     def __len__(self) -> int:
         return len(self._proxies)
