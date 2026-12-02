@@ -32,7 +32,7 @@ POLYGON_CHAIN_ID = 137
 SAFE_FACTORY = "0xaacFeEa03eb1561C4e67d661e40682Bd20E3541b"
 COMPUTE_PROXY_SELECTOR = "0xd600539a"  # keccak256("computeProxyAddress(address)")[:4]
 USDC_E = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
-DATA_API = "https://data-api.polymarket.com"
+DATA_API = "https://data-api.polymarket.com/v2"
 
 
 class PolymarketError(RuntimeError):
@@ -97,22 +97,32 @@ def get_positions(address: str, proxy: str | None = None) -> dict[str, Any]:
         "value": lambda: _get_json("/value", {"user": pw}, proxy),
         "cash": lambda: _cash(pw, proxy),
     })
-    value, cash = unwrap(r["value"]), unwrap(r["cash"])
-    if not isinstance(value, list):
+    response, cash = unwrap(r["value"]), unwrap(r["cash"])
+    value = response.get("data") if isinstance(response, dict) else None
+    try:
+        pos_usd = float(value["value"])
+    except (KeyError, TypeError, ValueError):
         raise PolymarketError("value: неожиданная схема")
-    pos_usd = 0.0
-    for row in value:
-        try:
-            pos_usd += float(row.get("value") or 0)
-        except (TypeError, ValueError):
-            raise PolymarketError(f"value: нечисловое значение {row!r}")
 
     details = []
     if pos_usd > 0:
-        positions = _get_json("/positions", {"user": pw, "sizeThreshold": 0}, proxy)
-        for p in positions if isinstance(positions, list) else []:
-            details.append({"type": "Position", "symbol": str(p.get("title") or p.get("asset") or "?")[:40],
-                            "amount": float(p.get("size") or 0), "value": float(p.get("currentValue") or 0)})
+        params = {"user": pw}
+        seen = set()
+        while True:
+            response = _get_json("/positions", params, proxy)
+            positions = response.get("data") if isinstance(response, dict) else None
+            if not isinstance(positions, list):
+                raise PolymarketError("positions: неожиданная схема")
+            for p in positions:
+                details.append({"type": "Position", "symbol": str(p.get("title") or p.get("token_id") or "?")[:40],
+                                "amount": float(p["current_size"]), "value": float(p["current_value"])})
+            cursor = (response.get("pagination") or {}).get("next_cursor")
+            if not cursor:
+                break
+            if cursor in seen:
+                raise PolymarketError("positions: повторяющийся курсор")
+            seen.add(cursor)
+            params = {"user": pw, "cursor": cursor}
     if cash > 0:
         details.append({"type": "Cash", "symbol": "USDC.e", "amount": cash, "value": cash})
     return {"total_usd": pos_usd + cash, "details": details, "proxy_wallet": pw}

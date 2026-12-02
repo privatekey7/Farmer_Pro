@@ -522,6 +522,8 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
     # 2) Токены: все сети одним запросом (cache_token_list); при сбое —
     #    по-сетевой token_list по сетям из агрегата (без агрегата — повтор).
     if isinstance(r["tokens"], Exception):
+        if _is_rate_limited(r["tokens"]):
+            raise r["tokens"]
         nonzero_chains = [c for c, v in agg_chains.items() if v > 0]
         if not nonzero_chains and not agg:
             raise r["tokens"]
@@ -771,7 +773,7 @@ def _error_result(address: str, err_msg: str) -> dict[str, Any]:
 
 
 def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Event | None = None,
-                 with_positions: bool = True) -> dict[str, Any]:
+                 with_positions: bool = True, *, timeout: float | None = None) -> dict[str, Any]:
     """Проверяет баланс одного кошелька с защитой от «фантомных» балансов.
 
     CORROBORATION_MIN_AGREE выборок запускаются одновременно через разные
@@ -793,8 +795,9 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
     snapshots: list[dict[str, Any]] = []
     pending: dict[Future, str] = {}
     started: dict[Future, float] = {}
-    attempts = 0
+    attempted: set[str] = set()
     last_error: Exception | None = None
+    deadline = time.monotonic() + timeout if timeout is not None else float("inf")
     # Кэш «поколения» выборок: нативные API и on-chain считаются один раз на
     # поколение. Хеджи зависших выборок начинают новое поколение, чтобы не
     # ждать тот же зависший запрос.
@@ -805,7 +808,8 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
         return stop_event is not None and stop_event.is_set()
 
     def budget_left() -> bool:
-        return len(snapshots) + len(pending) < max_fetches and attempts < max_attempts
+        return (len(snapshots) + len(pending) < max_fetches
+                and len(attempted) < max_attempts and time.monotonic() < deadline)
 
     def run_snapshot(proxy: str, shared: Memo, delay: float) -> dict[str, Any]:
         if delay > 0:
@@ -813,12 +817,11 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
         return _fetch_snapshot(address, proxy, shared, with_positions)
 
     def launch(delay: float = 0.0) -> bool:
-        nonlocal attempts
-        proxy = rotator.next()
+        proxy = rotator.next(attempted, allow_cooldown_fallback=False)
         if proxy is None:
             return False
         url = proxy.to_url()
-        attempts += 1
+        attempted.add(url)
         fut = pool.submit(run_snapshot, url, memo, delay)
         pending[fut] = url
         started[fut] = time.monotonic() + delay
@@ -842,11 +845,13 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
             if stopped():
                 return _error_result(address, "Stopped")
             now = time.monotonic()
+            if now >= deadline:
+                break
             live = active()
-            timeout = 0.5  # опрос stop_event
+            wait_timeout = 0.5
             if live and budget_left():
-                timeout = max(0.05, min(timeout, min(started[f] + SNAPSHOT_HEDGE_SEC - now for f in live)))
-            done, _ = wait(list(pending), timeout=timeout, return_when=FIRST_COMPLETED)
+                wait_timeout = max(0.05, min(wait_timeout, min(started[f] + SNAPSHOT_HEDGE_SEC - now for f in live)))
+            done, _ = wait(list(pending), timeout=min(wait_timeout, deadline - now), return_when=FIRST_COMPLETED)
             if not done:
                 if len(active()) < len(live) and budget_left():
                     memo = Memo()  # хедж: новое поколение, мимо зависших запросов
@@ -883,7 +888,9 @@ def check_wallet(address: str, rotator: ProxyRotator, stop_event: threading.Even
             cluster = _largest_agreeing_cluster(_eligible(snapshots) or snapshots)
             result = _finalize(_rep(cluster), snapshots, corroborated=False)
         if result is None:
-            return _error_result(address, str(last_error) if last_error else "Unknown error")
+            if timeout is not None and time.monotonic() >= deadline:
+                return _error_result(address, f"EVM verification timed out after {timeout:g}s")
+            return _error_result(address, str(last_error) if last_error else "No available proxies (all on cooldown)")
         for n in result["notes"]:
             logger.info("[%s] %s", address[:10], n)
         return result
