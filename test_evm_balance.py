@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.core.models import ProxyConfig, Result, ResultStatus, RunContext
 from app.integrations import balance_verifier as verifier, polymarket_client as polymarket
-from app.integrations.http_pool import DestinationUnavailable
+from app.integrations.http_pool import DestinationUnavailable, ProxyPaymentRequired
 from app.integrations.proxy_utils import ProxyRotator
 from app.integrations.rabby_client import RabbyThrottle
 from app.modules import evm_balance_checker as evm
@@ -110,6 +110,19 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(row.status, ResultStatus.ERROR)
         self.assertEqual(row.data["detail"], "Rabby token list: Timeout (curl 28; no HTTP response)")
         self.assertEqual({c.kwargs["proxy"] for c in factory.call_args_list}, {p.to_url() for p in proxies})
+
+    def test_proxy_payment_required_is_not_retried_by_other_wallets(self):
+        proxy_url = PROXY.to_url()
+        rotator = ProxyRotator([PROXY])
+        client = Mock()
+        client.get_cache_token_list.side_effect = ProxyPaymentRequired(proxy_url)
+        with patch.object(verifier, "RabbyClient", return_value=client), \
+                patch.object(verifier, "_chain_map", return_value={}):
+            first = verifier.check_wallet(ADDRESS, rotator, with_positions=False, allow_partial=True)
+            next_wallet = verifier.check_wallet("0x" + "b" * 40, rotator, allow_partial=True)
+        client.get_cache_token_list.assert_called_once()
+        for result in (first, next_wallet):
+            self.assertIn("Proxy payment required (CONNECT 402)", evm._to_result(result).data["detail"])
 
     def test_rabby_429_backs_off_and_recovers_request_slots(self):
         throttle = RabbyThrottle(slots=4)
