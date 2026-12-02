@@ -3,12 +3,15 @@ import threading
 import unittest
 from unittest.mock import Mock, call, patch
 
+from curl_cffi.requests import Response
+from curl_cffi.requests.exceptions import Timeout
 from PySide6.QtWidgets import QApplication
 
 from app.core.models import ProxyConfig, Result, ResultStatus, RunContext
 from app.integrations import balance_verifier as verifier, polymarket_client as polymarket
 from app.integrations.http_pool import DestinationUnavailable
 from app.integrations.proxy_utils import ProxyRotator
+from app.integrations.rabby_client import RabbyThrottle
 from app.modules import evm_balance_checker as evm
 
 
@@ -91,6 +94,36 @@ class VerificationTest(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_no_http_response_reports_transport_reason_and_tries_another_proxy(self):
+        response = Response()
+        response.status_code = 0
+        failure = Timeout("secret proxy URL", 28, response)
+        client = Mock()
+        client.get_cache_token_list.side_effect = failure
+        client.get_total_balance.return_value = {}
+        proxies = [PROXY, ProxyConfig("second.example", 8080), ProxyConfig("third.example", 8080)]
+        with patch.object(verifier, "RabbyClient", return_value=client) as factory, \
+                patch.object(verifier, "_chain_map", return_value={}):
+            result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies),
+                                           with_positions=False, allow_partial=True)
+        row = evm._to_result(result)
+        self.assertEqual(row.status, ResultStatus.ERROR)
+        self.assertEqual(row.data["detail"], "Rabby token list: Timeout (curl 28; no HTTP response)")
+        self.assertEqual({c.kwargs["proxy"] for c in factory.call_args_list}, {p.to_url() for p in proxies})
+
+    def test_rabby_429_backs_off_and_recovers_request_slots(self):
+        throttle = RabbyThrottle(slots=4)
+        with patch("app.integrations.rabby_client.time.monotonic", return_value=10):
+            throttle.observe(Mock(status_code=429, headers={"retry-after": "3"}))
+            self.assertEqual(throttle._resume_at, 13)
+            self.assertEqual(throttle._slots, 2)
+            throttle.observe(Mock(status_code=429, headers={}))
+            self.assertEqual(throttle._slots, 2)
+        with patch("app.integrations.rabby_client.time.monotonic", return_value=14):
+            for _ in range(4):
+                throttle.observe(Mock(status_code=200, ok=True))
+            self.assertEqual(throttle._slots, 3)
+
     def test_partial_balance_excludes_unavailable_rpc_and_appchain_and_rabby_aggregate(self):
         client = Mock()
         client.get_total_balance.return_value = {"total_usd_value": 9999, "chain_list": []}
@@ -123,6 +156,21 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(set(result["skipped_sources"]), {"dbk token RPC", "polymarket"})
         self.assertEqual([t["chain"] for t in result["tokens_data"]], ["base"])
         self.assertIn("polymarket", evm._to_result(result).data["detail"])
+
+    def test_failed_token_refresh_does_not_lose_snapshot(self):
+        client = Mock()
+        client.get_total_balance.return_value = {
+            "total_usd_value": 10, "chain_list": [{"id": "eth", "usd_value": 10}],
+        }
+        client.get_cache_token_list.return_value = []
+        response = Response()
+        response.status_code = 0
+        client.get_token_list.side_effect = Timeout("timed out", 28, response)
+        with patch.object(verifier, "RabbyClient", return_value=client), \
+                patch.object(verifier, "_chain_map", return_value={}):
+            snapshot = verifier._fetch_snapshot(ADDRESS, PROXY.to_url(), with_positions=False, allow_partial=True)
+        self.assertEqual(snapshot["total_usd"], 0)
+        self.assertIn("curl 28", snapshot["skipped_sources"]["eth Rabby token refresh"])
 
     def test_partial_snapshot_cannot_corroborate_full_balance(self):
         proxies = [PROXY, ProxyConfig("second.example", 8080)]
