@@ -183,8 +183,51 @@ class VerificationTest(unittest.TestCase):
             result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies), allow_partial=True)
         self.assertEqual(result["status"], "UNVERIFIED")
 
+    def test_incomplete_snapshot_never_sets_total_when_more_complete_evidence_exists(self):
+        proxies = [PROXY, ProxyConfig("second.example", 8080), ProxyConfig("third.example", 8080)]
+        low = {"address": ADDRESS, "total_usd": 0.01,
+               "skipped_sources": {"Rabby protocols": "Timeout"}}
+        high = {"address": ADDRESS, "total_usd": 9.16, "_confirmed": {("soneium", "eth")},
+                "_protocols_foreign": True}
+        with patch.object(verifier, "_fetch_snapshot", side_effect=lambda _address, url, *_args, **_kwargs:
+                          low if url != PROXY.to_url() else high):
+            result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies), allow_partial=True)
+        self.assertEqual(result["status"], "UNVERIFIED")
+        self.assertEqual(result["total_usd"], 9.16)
+
+    def test_partial_agreement_cannot_outvote_more_complete_eligible_snapshot(self):
+        low = {"total_usd": 0.01, "skipped_sources": {"dbk token RPC": "Timeout"}}
+        high = {"total_usd": 0.50}
+        self.assertEqual(verifier._partial_agreement([low, low.copy(), high]), [high])
+
+    def test_shared_optional_failure_is_retried_via_other_snapshot_proxy(self):
+        shared = Mock()
+        key = ("native", "polymarket")
+        failed = verifier._MemoSourceError("http://first.example")
+        shared.get.side_effect = [failed, {"total_usd": 4}]
+        fetch = Mock()
+        proxy = "http://second.example"
+        result = verifier._shared_source(shared, key, proxy, fetch)
+        self.assertEqual(result, {"total_usd": 4})
+        self.assertEqual(shared.get.call_args, call((*key, proxy), fetch))
+
 
 class EvmProgressTest(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_addresses_emit_rows_but_only_check_once(self):
+        app = QApplication.instance() or QApplication([])
+        module = evm.EvmBalanceCheckerModule()
+        widget = module.get_config_widget()
+        aliases = [ADDRESS, "0x" + "A" * 40, ADDRESS]
+        checked = Result(item=ADDRESS, status=ResultStatus.OK, data={"total_usd": 3})
+        with patch.object(widget, "get_wallets", return_value=aliases), \
+                patch.object(widget, "get_proxies", return_value=[PROXY]), \
+                patch.object(evm, "_check_wallet_sync", return_value=checked) as check:
+            ctx = RunContext(items=[], proxies=[PROXY], rpc_urls=[], concurrency=10)
+            results = [result async for result in module.run(ctx)]
+        check.assert_called_once()
+        self.assertEqual([result.item for result in results], aliases)
+        self.assertEqual([result.data["total_usd"] for result in results], [3, 3, 3])
+
     async def test_245_wallets_report_progress_before_first_wallet_finishes(self):
         app = QApplication.instance() or QApplication([])
         module = evm.EvmBalanceCheckerModule()
