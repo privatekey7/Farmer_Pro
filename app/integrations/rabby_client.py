@@ -2,7 +2,6 @@
 from __future__ import annotations
 import threading
 import time
-from contextlib import contextmanager
 from typing import Any
 
 from app.integrations import http_pool
@@ -54,48 +53,6 @@ def _is_core_token(token: dict) -> bool:
     )
 
 
-class RabbyThrottle:
-    def __init__(self, slots: int = 16) -> None:
-        self._max_slots = slots
-        self._slots = slots
-        self._active = 0
-        self._successes = 0
-        self._resume_at = 0.0
-        self._condition = threading.Condition()
-
-    @contextmanager
-    def request_slot(self, deadline: float):
-        with self._condition:
-            while True:
-                now = time.monotonic()
-                if now >= deadline:
-                    raise TimeoutError("Rabby request budget expired while waiting for a slot")
-                if self._active < self._slots and now >= self._resume_at:
-                    self._active += 1
-                    break
-                self._condition.wait(min(deadline - now, max(0.1, self._resume_at - now)))
-        try:
-            yield
-        finally:
-            with self._condition:
-                self._active -= 1
-                self._condition.notify_all()
-
-    def observe(self, response: Any) -> None:
-        with self._condition:
-            now = time.monotonic()
-            if response.status_code == 429:
-                if now >= self._resume_at:
-                    self._slots = max(2, self._slots // 2)
-                self._resume_at = max(self._resume_at, now + http_pool.retry_after(response, 1.0))
-                self._successes = 0
-            elif response.ok and now >= self._resume_at:
-                self._successes += 1
-                if self._successes >= 2 * self._slots:
-                    self._slots = min(self._max_slots, self._slots + 1)
-                    self._successes = 0
-
-
 class RabbyClient:
     """Клиент Rabby API (api.rabby.io). Прокси обязателен.
 
@@ -115,14 +72,11 @@ class RabbyClient:
     выборку повторяет верификатор уже через другой прокси.
     """
 
-    def __init__(self, proxy: str, throttle: RabbyThrottle | None = None,
-                 deadline: float = float("inf")) -> None:
+    def __init__(self, proxy: str) -> None:
         if not proxy:
             raise ValueError("Прокси обязателен для Rabby API")
         self._proxy = proxy
         self._api_key, self._key_time = _current_key()
-        self._throttle = throttle
-        self._deadline = deadline
 
     def _build_headers(self, params: dict, method: str, path: str) -> dict:
         # Состав и кейсинг — строго по HAR расширения Rabby: отклонение
@@ -149,17 +103,14 @@ class RabbyClient:
 
     def _get(self, path: str, params: dict | None = None) -> Any:
         params = params or {}
-
-        def request(timeout: float):
-            return http_pool.get(API_BASE + path, self._proxy, params=params, timeout=timeout,
-                                 headers=self._build_headers(params, "GET", path))
-
-        if self._throttle is None:
-            resp = request(REQUEST_TIMEOUT)
-        else:
-            with self._throttle.request_slot(self._deadline):
-                resp = request(min(REQUEST_TIMEOUT, max(0.1, self._deadline - time.monotonic())))
-                self._throttle.observe(resp)
+        headers = self._build_headers(params, "GET", path)
+        resp = http_pool.get(
+            API_BASE + path,
+            self._proxy,
+            params=params,
+            headers=headers,
+            timeout=REQUEST_TIMEOUT,
+        )
 
         # Ротация ключа читается ДО raise_for_status: сервер может выдать
         # новый ключ и вместе с ошибкой (429/403) — раньше он терялся.
