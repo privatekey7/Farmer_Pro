@@ -139,6 +139,11 @@ class ProxyTransportTest(unittest.TestCase):
                 worker.join()
         self.assertEqual(connects, ["api.hyperliquid.xyz:443"])
 
+    def test_payment_required_tunnel_is_permanently_rejected(self):
+        with patch.object(http_pool, "session", side_effect=OSError("CONNECT tunnel failed, response 402")):
+            with self.assertRaisesRegex(http_pool.ProxyPaymentRequired, "CONNECT 402"):
+                http_pool.get("https://upstream.example", "http://proxy.example")
+
     def test_rpc_connect_403_falls_back_without_discarding_proxy(self):
         connects = []
 

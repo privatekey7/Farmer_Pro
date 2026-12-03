@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import AsyncIterator
 
 from PySide6.QtCore import QObject, Signal
@@ -10,13 +11,15 @@ from app.core.base_module import BaseModule
 from app.core.models import RunContext, Result, ResultStatus, ColumnDef
 from app.integrations.balance_verifier import MIN_VALUE_DISPLAY, check_wallet
 from app.integrations.proxy_utils import ProxyRotator
+from app.integrations.rabby_client import RabbyThrottle
 
 # Защита от фантомных балансов (с 11.09.2026 Rabby отдаёт для части адресов
 # чужие данные) — в app/integrations/balance_verifier.py: итог собирается
 # только из проверенных компонентов, агрегат Rabby — лишь контроль, баланс
 # принимается при согласии двух независимых выборок, иначе UNVERIFIED.
 
-WALLET_CHECK_TIMEOUT_SEC = 14
+WALLET_CHECK_TIMEOUT_SEC = 32
+MAX_WALLET_CONCURRENCY = 12
 
 _STATUS = {
     "OK": ResultStatus.OK,
@@ -29,7 +32,8 @@ def _to_result(res: dict) -> Result:
     address = res["address"]
     status = _STATUS.get(res.get("status", ""))
     if status is None:
-        return Result(item=address, status=ResultStatus.ERROR, error=res.get("error") or "Unknown error")
+        reason = res.get("error") or "EVM verification failed without a source response"
+        return Result(item=address, status=ResultStatus.ERROR, data={"detail": reason}, error=reason)
 
     tokens_data = res["tokens_data"]
     protocols_data = res["protocols_data"]
@@ -71,9 +75,10 @@ def _check_wallet_sync(
     address: str,
     rotator: ProxyRotator,
     stop_event: threading.Event,
+    throttle: RabbyThrottle,
 ) -> Result:
     return _to_result(check_wallet(address, rotator, stop_event, timeout=WALLET_CHECK_TIMEOUT_SEC,
-                                   allow_partial=True))
+                                   allow_partial=True, rabby_throttle=throttle))
 
 
 class _EvmSignals(QObject):
@@ -122,22 +127,25 @@ class EvmBalanceCheckerModule(BaseModule):
         self._stop_event.clear()
 
         wallets = self._widget.get_wallets()
+        addresses: dict[str, list[str]] = {}
+        for address in wallets:
+            addresses.setdefault(address.lower(), []).append(address)
         proxies = self._widget.get_proxies()
         distinct_proxies = {proxy.to_url(): proxy for proxy in proxies}
         rotator = ProxyRotator(list(distinct_proxies.values()))
+        throttle = RabbyThrottle()
         proxy_count = len(distinct_proxies)
         logger = ctx.extra.get("logger")
 
-        # Параллельность: ограничение — сеть, не CPU. Раньше использовался
-        # дефолтный executor (max ~12-32 потока), и он был узким горлышком
-        # независимо от ctx.concurrency. Теперь пул сразу под нужный размер.
-        concurrency = max(1, min(int(ctx.concurrency or 16), 200, max(1, len(wallets))))
+        concurrency = max(1, min(int(ctx.concurrency or 16), MAX_WALLET_CONCURRENCY, len(addresses)))
         # Две независимые выборки на кошелёк.
         if proxy_count:
             concurrency = min(concurrency, max(1, proxy_count // 2))
         if logger:
             logger.info(f"Checking {len(wallets)} EVM wallets with {proxy_count} distinct proxies "
                         f"({concurrency} wallets at a time)…")
+            if len(addresses) != len(wallets):
+                logger.info(f"Checking {len(addresses)} unique addresses; duplicate rows share the same result.")
         semaphore = asyncio.Semaphore(concurrency)
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="evm-wallet")
@@ -145,12 +153,12 @@ class EvmBalanceCheckerModule(BaseModule):
         async def _check(addr: str) -> Result:
             async with semaphore:
                 if self._stop_event.is_set():
-                    return Result(item=addr, status=ResultStatus.ERROR, error="Stopped")
+                    return _to_result({"address": addr, "error": "Stopped"})
                 return await loop.run_in_executor(
-                    executor, _check_wallet_sync, addr, rotator, self._stop_event
+                    executor, _check_wallet_sync, addr, rotator, self._stop_event, throttle
                 )
 
-        tasks = [asyncio.create_task(_check(addr)) for addr in wallets]
+        tasks = [asyncio.create_task(_check(group[0])) for group in addresses.values()]
         try:
             for fut in asyncio.as_completed(tasks):
                 if self._stop_event.is_set():
@@ -160,12 +168,14 @@ class EvmBalanceCheckerModule(BaseModule):
                 if self._stop_event.is_set():
                     break
                 detail = result.data.pop("_detail", {})
-                self._results.append(result)
-                self._details[result.item] = detail
-                completed = len(self._results)
-                if logger and (completed == 1 or completed % 10 == 0 or completed == len(wallets)):
-                    logger.info(f"EVM wallets checked: {completed}/{len(wallets)}")
-                yield result
+                for address in addresses[result.item.lower()]:
+                    row = replace(result, item=address, data=result.data.copy())
+                    self._results.append(row)
+                    self._details[address] = detail
+                    completed = len(self._results)
+                    if logger and (completed == 1 or completed % 10 == 0 or completed == len(wallets)):
+                        logger.info(f"EVM wallets checked: {completed}/{len(wallets)}")
+                    yield row
         finally:
             for task in tasks:
                 task.cancel()
