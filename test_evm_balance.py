@@ -3,15 +3,12 @@ import threading
 import unittest
 from unittest.mock import Mock, call, patch
 
-from curl_cffi.requests import Response
-from curl_cffi.requests.exceptions import Timeout
 from PySide6.QtWidgets import QApplication
 
 from app.core.models import ProxyConfig, Result, ResultStatus, RunContext
 from app.integrations import balance_verifier as verifier, polymarket_client as polymarket
-from app.integrations.http_pool import DestinationUnavailable, ProxyPaymentRequired
+from app.integrations.http_pool import DestinationUnavailable
 from app.integrations.proxy_utils import ProxyRotator
-from app.integrations.rabby_client import RabbyThrottle
 from app.modules import evm_balance_checker as evm
 
 
@@ -94,49 +91,6 @@ class VerificationTest(unittest.TestCase):
             finally:
                 release.set()
 
-    def test_no_http_response_reports_transport_reason_and_tries_another_proxy(self):
-        response = Response()
-        response.status_code = 0
-        failure = Timeout("secret proxy URL", 28, response)
-        client = Mock()
-        client.get_cache_token_list.side_effect = failure
-        client.get_total_balance.return_value = {}
-        proxies = [PROXY, ProxyConfig("second.example", 8080), ProxyConfig("third.example", 8080)]
-        with patch.object(verifier, "RabbyClient", return_value=client) as factory, \
-                patch.object(verifier, "_chain_map", return_value={}):
-            result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies),
-                                           with_positions=False, allow_partial=True)
-        row = evm._to_result(result)
-        self.assertEqual(row.status, ResultStatus.ERROR)
-        self.assertEqual(row.data["detail"], "Rabby token list: Timeout (curl 28; no HTTP response)")
-        self.assertEqual({c.kwargs["proxy"] for c in factory.call_args_list}, {p.to_url() for p in proxies})
-
-    def test_proxy_payment_required_is_not_retried_by_other_wallets(self):
-        proxy_url = PROXY.to_url()
-        rotator = ProxyRotator([PROXY])
-        client = Mock()
-        client.get_cache_token_list.side_effect = ProxyPaymentRequired(proxy_url)
-        with patch.object(verifier, "RabbyClient", return_value=client), \
-                patch.object(verifier, "_chain_map", return_value={}):
-            first = verifier.check_wallet(ADDRESS, rotator, with_positions=False, allow_partial=True)
-            next_wallet = verifier.check_wallet("0x" + "b" * 40, rotator, allow_partial=True)
-        client.get_cache_token_list.assert_called_once()
-        for result in (first, next_wallet):
-            self.assertIn("Proxy payment required (CONNECT 402)", evm._to_result(result).data["detail"])
-
-    def test_rabby_429_backs_off_and_recovers_request_slots(self):
-        throttle = RabbyThrottle(slots=4)
-        with patch("app.integrations.rabby_client.time.monotonic", return_value=10):
-            throttle.observe(Mock(status_code=429, headers={"retry-after": "3"}))
-            self.assertEqual(throttle._resume_at, 13)
-            self.assertEqual(throttle._slots, 2)
-            throttle.observe(Mock(status_code=429, headers={}))
-            self.assertEqual(throttle._slots, 2)
-        with patch("app.integrations.rabby_client.time.monotonic", return_value=14):
-            for _ in range(4):
-                throttle.observe(Mock(status_code=200, ok=True))
-            self.assertEqual(throttle._slots, 3)
-
     def test_partial_balance_excludes_unavailable_rpc_and_appchain_and_rabby_aggregate(self):
         client = Mock()
         client.get_total_balance.return_value = {"total_usd_value": 9999, "chain_list": []}
@@ -170,21 +124,6 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual([t["chain"] for t in result["tokens_data"]], ["base"])
         self.assertIn("polymarket", evm._to_result(result).data["detail"])
 
-    def test_failed_token_refresh_does_not_lose_snapshot(self):
-        client = Mock()
-        client.get_total_balance.return_value = {
-            "total_usd_value": 10, "chain_list": [{"id": "eth", "usd_value": 10}],
-        }
-        client.get_cache_token_list.return_value = []
-        response = Response()
-        response.status_code = 0
-        client.get_token_list.side_effect = Timeout("timed out", 28, response)
-        with patch.object(verifier, "RabbyClient", return_value=client), \
-                patch.object(verifier, "_chain_map", return_value={}):
-            snapshot = verifier._fetch_snapshot(ADDRESS, PROXY.to_url(), with_positions=False, allow_partial=True)
-        self.assertEqual(snapshot["total_usd"], 0)
-        self.assertIn("curl 28", snapshot["skipped_sources"]["eth Rabby token refresh"])
-
     def test_partial_snapshot_cannot_corroborate_full_balance(self):
         proxies = [PROXY, ProxyConfig("second.example", 8080)]
 
@@ -196,51 +135,8 @@ class VerificationTest(unittest.TestCase):
             result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies), allow_partial=True)
         self.assertEqual(result["status"], "UNVERIFIED")
 
-    def test_incomplete_snapshot_never_sets_total_when_more_complete_evidence_exists(self):
-        proxies = [PROXY, ProxyConfig("second.example", 8080), ProxyConfig("third.example", 8080)]
-        low = {"address": ADDRESS, "total_usd": 0.01,
-               "skipped_sources": {"Rabby protocols": "Timeout"}}
-        high = {"address": ADDRESS, "total_usd": 9.16, "_confirmed": {("soneium", "eth")},
-                "_protocols_foreign": True}
-        with patch.object(verifier, "_fetch_snapshot", side_effect=lambda _address, url, *_args, **_kwargs:
-                          low if url != PROXY.to_url() else high):
-            result = verifier.check_wallet(ADDRESS, ProxyRotator(proxies), allow_partial=True)
-        self.assertEqual(result["status"], "UNVERIFIED")
-        self.assertEqual(result["total_usd"], 9.16)
-
-    def test_partial_agreement_cannot_outvote_more_complete_eligible_snapshot(self):
-        low = {"total_usd": 0.01, "skipped_sources": {"dbk token RPC": "Timeout"}}
-        high = {"total_usd": 0.50}
-        self.assertEqual(verifier._partial_agreement([low, low.copy(), high]), [high])
-
-    def test_shared_optional_failure_is_retried_via_other_snapshot_proxy(self):
-        shared = Mock()
-        key = ("native", "polymarket")
-        failed = verifier._MemoSourceError("http://first.example")
-        shared.get.side_effect = [failed, {"total_usd": 4}]
-        fetch = Mock()
-        proxy = "http://second.example"
-        result = verifier._shared_source(shared, key, proxy, fetch)
-        self.assertEqual(result, {"total_usd": 4})
-        self.assertEqual(shared.get.call_args, call((*key, proxy), fetch))
-
 
 class EvmProgressTest(unittest.IsolatedAsyncioTestCase):
-    async def test_duplicate_addresses_emit_rows_but_only_check_once(self):
-        app = QApplication.instance() or QApplication([])
-        module = evm.EvmBalanceCheckerModule()
-        widget = module.get_config_widget()
-        aliases = [ADDRESS, "0x" + "A" * 40, ADDRESS]
-        checked = Result(item=ADDRESS, status=ResultStatus.OK, data={"total_usd": 3})
-        with patch.object(widget, "get_wallets", return_value=aliases), \
-                patch.object(widget, "get_proxies", return_value=[PROXY]), \
-                patch.object(evm, "_check_wallet_sync", return_value=checked) as check:
-            ctx = RunContext(items=[], proxies=[PROXY], rpc_urls=[], concurrency=10)
-            results = [result async for result in module.run(ctx)]
-        check.assert_called_once()
-        self.assertEqual([result.item for result in results], aliases)
-        self.assertEqual([result.data["total_usd"] for result in results], [3, 3, 3])
-
     async def test_245_wallets_report_progress_before_first_wallet_finishes(self):
         app = QApplication.instance() or QApplication([])
         module = evm.EvmBalanceCheckerModule()

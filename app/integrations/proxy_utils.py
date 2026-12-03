@@ -41,7 +41,6 @@ class ProxyRotator:
         self._index = 0
         self._lock = threading.Lock()
         self._cooldown_until: dict[str, float] = {}
-        self._rejected: dict[str, str] = {}
 
     def next(self, exclude: AbstractSet[str] = frozenset(), *,
              allow_cooldown_fallback: bool = True) -> ProxyConfig | None:
@@ -71,22 +70,6 @@ class ProxyRotator:
     def is_empty(self) -> bool:
         with self._lock:
             return all(self._cooldown_until.get(p.to_url(), 0.0) == inf for p in self._proxies)
-
-    def reject(self, proxy_url: str, reason: str) -> None:
-        with self._lock:
-            self._cooldown_until[proxy_url] = inf
-            self._rejected[proxy_url] = reason
-
-    def rejection_reason(self) -> str | None:
-        with self._lock:
-            reasons = {self._rejected.get(p.to_url()) for p in self._proxies}
-            return next(iter(reasons)) if len(reasons) == 1 else None
-
-    def cooldown_remaining(self, exclude: AbstractSet[str]) -> float:
-        with self._lock:
-            earliest = min((self._cooldown_until.get(p.to_url(), 0.0)
-                            for p in self._proxies if p.to_url() not in exclude), default=inf)
-            return max(0.0, earliest - time.monotonic())
 
     def __len__(self) -> int:
         return len(self._proxies)
