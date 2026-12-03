@@ -64,16 +64,11 @@ def session(proxy: str | None) -> Iterator[cffi_requests.Session]:
 
 
 class ProxyDead(RuntimeError):
-    """The proxy rejected the tunnel for a non-transient reason."""
+    """Прокси отклонил авторизацию (407) — повторять через него бессмысленно."""
 
     def __init__(self, proxy: str | None, msg: str):
         super().__init__(msg)
         self.proxy = proxy
-
-
-class ProxyPaymentRequired(ProxyDead):
-    def __init__(self, proxy: str):
-        super().__init__(proxy, "Proxy payment required (CONNECT 402)")
 
 
 class DestinationUnavailable(RuntimeError):
@@ -109,8 +104,6 @@ def request(method: str, url: str, proxy: str | None, **kw: Any) -> cffi_request
         with session(proxy) as s:
             return s.request(method, url, **kw)
     except Exception as e:
-        if proxy and "CONNECT tunnel failed, response 402" in str(e):
-            raise ProxyPaymentRequired(proxy) from e
         if proxy and _is_proxy_failure(e):
             raise ProxyDead(proxy, f"прокси недоступен: {str(e)[:120]}") from e
         if proxy and ("CONNECT tunnel failed, response 403" in str(e) or isinstance(e, SSLError)):
