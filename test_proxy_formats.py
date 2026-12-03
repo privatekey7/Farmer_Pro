@@ -71,6 +71,44 @@ class ProxyFormatTest(unittest.TestCase):
 
 
 class ProxyTransportTest(unittest.TestCase):
+    def test_http_pool_reuses_a_connection_across_threads(self):
+        connections = []
+
+        class KeepAlive(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                super().setup()
+                connections.append(self.client_address)
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), KeepAlive) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            url = f"http://127.0.0.1:{server.server_port}/"
+            statuses = []
+            try:
+                with patch.dict("os.environ", {"NO_PROXY": "*"}), patch.object(http_pool, "_POOL", {}):
+                    for _ in range(2):
+                        request = threading.Thread(
+                            target=lambda: statuses.append(http_pool.get(url, None, timeout=3).status_code))
+                        request.start()
+                        request.join()
+                    for session in http_pool._POOL.get("", []):
+                        session.close()
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(statuses, [200, 200])
+        self.assertEqual(len(connections), 1)
+
     def test_socks_proxy_auth_over_httpx_requests_and_curl(self):
         from socketserver import StreamRequestHandler, TCPServer
 

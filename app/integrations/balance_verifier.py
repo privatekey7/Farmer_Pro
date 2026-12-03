@@ -618,6 +618,7 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
 
     # 2) Токены: все сети одним запросом (cache_token_list); при сбое —
     #    по-сетевой token_list по сетям из агрегата (без агрегата — повтор).
+    per_chain: dict[str, Any] = {}
     if isinstance(r["tokens"], Exception):
         if allow_partial and _is_rate_limited(r["tokens"]):
             raise RabbyTokenListError(r["tokens"]) from r["tokens"]
@@ -700,13 +701,13 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
             key = (app_id, proto.get("name", "?"), ch)
             evm_positions[key] = evm_positions.get(key, 0.0) + value
 
-    # 2b) On-chain проверка токенов (фантомы отбрасываются, количества сверяются)
-    #     и — одновременно с ней — свежий token_list по сетям, где агрегат выше
-    #     токенов + EVM-позиций (устаревший кэш или фантом агрегата). Список
-    #     таких сетей угадывается по непроверенным токенам и уточняется после
-    #     проверки; кандидаты из token_list принимаются только после on-chain
-    #     подтверждения.
+    # 2b) После on-chain проверки запрашиваем token_list только для сетей,
+    #     где проверенные токены и EVM-позиции не объясняют агрегат Rabby.
+    #     Кандидаты принимаются только после on-chain подтверждения.
     def fetch_fresh(chain: str) -> Any:
+        cached = per_chain.get(chain)
+        if cached is not None and not isinstance(cached, Exception):
+            return lambda: cached
         return lambda: client.get_token_list(address, chain_id=chain)
 
     def suspects_for(toks: list[dict]) -> list[str]:
@@ -716,25 +717,21 @@ def _fetch_snapshot(address: str, proxy: str, shared: Memo | None = None,
                        and not _close(v, by.get(c, 0.0) + proto_by_chain.get(c, 0.0))),
                       key=lambda c: -agg_chains[c])
 
-    stage: dict[Any, Any] = {("fresh", c): fetch_fresh(c) for c in suspects_for(tokens)[:CHAIN_REFETCH_MAX]}
     raw_tokens = tokens
     rabby_tokens_usd = sum(_token_value(t) for t in raw_tokens)
     stats: dict[str, Any] = {"rejected_usd": 0.0, "confirmed": set()}
-    stage["verify"] = lambda: _verify_tokens(raw_tokens, address, chain_map, notes, require=False,
-                                             proxy=proxy, memo=shared, stats=stats,
-                                             skipped=skipped if allow_partial else None)
-    fresh = run_parallel(stage)
-    tokens = unwrap(fresh.pop("verify"))
+    tokens = _verify_tokens(raw_tokens, address, chain_map, notes, require=False,
+                            proxy=proxy, memo=shared, stats=stats,
+                            skipped=skipped if allow_partial else None)
 
     suspects = suspects_for(tokens)
     refetch = suspects[:CHAIN_REFETCH_MAX]
-    missing = [c for c in refetch if ("fresh", c) not in fresh]
-    fresh.update(run_parallel({("fresh", c): fetch_fresh(c) for c in missing}))
+    fresh = run_parallel({c: fetch_fresh(c) for c in refetch})
 
     have = {_token_key(t) for t in tokens}
     candidates: dict[str, list[dict]] = {}
     for chain in refetch:
-        answer = fresh[("fresh", chain)]
+        answer = fresh[chain]
         if allow_partial and isinstance(answer, Exception):
             skipped[f"{chain} Rabby token refresh"] = _source_error(answer)
             continue

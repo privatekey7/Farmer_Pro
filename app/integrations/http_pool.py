@@ -30,7 +30,7 @@ _BLOCKED: dict[tuple[str, str], tuple[float, str]] = {}
 
 
 def _new_session(proxy: str | None) -> cffi_requests.Session:
-    kw: dict[str, Any] = {"impersonate": IMPERSONATE}
+    kw: dict[str, Any] = {"impersonate": IMPERSONATE, "use_thread_local_curl": False}
     if proxy:
         kw["proxies"] = {"https": proxy, "http": proxy}
     return cffi_requests.Session(**kw)

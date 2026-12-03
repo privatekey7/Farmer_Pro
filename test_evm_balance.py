@@ -185,6 +185,39 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(snapshot["total_usd"], 0)
         self.assertIn("curl 28", snapshot["skipped_sources"]["eth Rabby token refresh"])
 
+    def test_refresh_waits_for_onchain_amount_before_fetching_token_list(self):
+        client = Mock()
+        client.get_total_balance.return_value = {
+            "total_usd_value": 10, "chain_list": [{"id": "eth", "usd_value": 10}],
+        }
+        client.get_cache_token_list.return_value = [
+            {"symbol": "ETH", "chain": "eth", "id": "eth", "amount": 1, "price": 1},
+        ]
+        with patch.object(verifier, "RabbyClient", return_value=client), \
+                patch.object(verifier, "_chain_map", return_value={}), \
+                patch.object(verifier, "_onchain_verify_token", return_value=10) as verify:
+            snapshot = verifier._fetch_snapshot(ADDRESS, PROXY.to_url(), with_positions=False, allow_partial=True)
+        verify.assert_called_once()
+        client.get_token_list.assert_not_called()
+        self.assertEqual(snapshot["total_usd"], 10)
+
+    def test_refresh_reuses_a_successful_per_chain_token_list_fallback(self):
+        client = Mock()
+        client.get_total_balance.return_value = {
+            "total_usd_value": 10, "chain_list": [{"id": "eth", "usd_value": 10}],
+        }
+        client.get_cache_token_list.side_effect = RuntimeError("unavailable")
+        client.get_token_list.return_value = [
+            {"symbol": "ETH", "chain": "eth", "id": "eth", "amount": 10, "price": 1},
+        ]
+        with patch.object(verifier, "RabbyClient", return_value=client), \
+                patch.object(verifier, "_chain_map", return_value={}), \
+                patch.object(verifier, "_onchain_verify_token", return_value=0) as verify:
+            snapshot = verifier._fetch_snapshot(ADDRESS, PROXY.to_url(), with_positions=False, allow_partial=True)
+        client.get_token_list.assert_called_once_with(ADDRESS, chain_id="eth")
+        verify.assert_called_once()
+        self.assertEqual(snapshot["total_usd"], 0)
+
     def test_partial_snapshot_cannot_corroborate_full_balance(self):
         proxies = [PROXY, ProxyConfig("second.example", 8080)]
 
