@@ -1,22 +1,34 @@
 from __future__ import annotations
+
 import asyncio
 import threading
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import AsyncIterator
 
 from PySide6.QtCore import QObject, Signal
 
 from app.core.base_module import BaseModule
-from app.core.models import RunContext, Result, ResultStatus, ColumnDef
+from app.core.models import ColumnDef, Result, ResultStatus, RunContext
 from app.integrations.balance_verifier import MIN_VALUE_DISPLAY, check_wallet
 from app.integrations.proxy_utils import ProxyRotator
 
 # Защита от фантомных балансов (с 11.09.2026 Rabby отдаёт для части адресов
 # чужие данные) — в app/integrations/balance_verifier.py: итог собирается
-# только из проверенных компонентов, агрегат Rabby — лишь контроль, баланс
-# принимается при согласии двух независимых выборок, иначе UNVERIFIED.
+# только из проверенных компонентов (токены — с подтверждением в сети, DeFi —
+# перекрёстно, app-chain — нативными API).
 
-WALLET_CHECK_TIMEOUT_SEC = 14
+WALLET_CHECK_TIMEOUT_SEC = 90
+# Кошелёк со статусом UNVERIFIED/ERROR перепроверяется в конце прогона: сбой
+# Rabby или RPC обычно проходит за десятки секунд.
+RECHECK_DELAY_SEC = 20
+# Кошельков одновременно на один прокси. Rabby режет путь cache_token_list
+# глобально, поэтому больше параллельности ≠ быстрее (замер 20.12.2026).
+WALLETS_PER_PROXY = 0.4
+MAX_CONCURRENCY = 40
+
+
+def default_concurrency(proxy_count: int) -> int:
+    return max(1, min(MAX_CONCURRENCY, int(proxy_count * WALLETS_PER_PROXY)))
 
 _STATUS = {
     "OK": ResultStatus.OK,
@@ -58,9 +70,7 @@ def _to_result(res: dict) -> Result:
             "active_chains":  chains,
             "chains":         chains,
             "top_chain_usd":  top_chain_usd,
-            "skipped_sources": res.get("skipped_sources", {}),
-            "detail": "; ".join(f"{name}: {reason}" for name, reason in
-                                sorted(res.get("skipped_sources", {}).items())),
+            "detail":         res.get("error") or "",
             "_detail":        {"tokens_data": tokens_data, "protocols_data": protocols_data},
         },
         error=res.get("error") or None,
@@ -72,8 +82,7 @@ def _check_wallet_sync(
     rotator: ProxyRotator,
     stop_event: threading.Event,
 ) -> Result:
-    return _to_result(check_wallet(address, rotator, stop_event, timeout=WALLET_CHECK_TIMEOUT_SEC,
-                                   allow_partial=True))
+    return _to_result(check_wallet(address, rotator, stop_event, timeout=WALLET_CHECK_TIMEOUT_SEC))
 
 
 class _EvmSignals(QObject):
@@ -95,7 +104,7 @@ class EvmBalanceCheckerModule(BaseModule):
             ColumnDef(key="top_tokens",     label="Top Tokens"),
             ColumnDef(key="active_chains",  label="Chains"),
             ColumnDef(key="top_chain_usd",  label="Top Chain"),
-            ColumnDef(key="detail",         label="Skipped Sources", width=260),
+            ColumnDef(key="detail",         label="Note",         width=260),
         ]
 
     def __init__(self) -> None:
@@ -128,36 +137,39 @@ class EvmBalanceCheckerModule(BaseModule):
         proxy_count = len(distinct_proxies)
         logger = ctx.extra.get("logger")
 
-        # Параллельность: ограничение — сеть, не CPU. Раньше использовался
-        # дефолтный executor (max ~12-32 потока), и он был узким горлышком
-        # независимо от ctx.concurrency. Теперь пул сразу под нужный размер.
-        concurrency = max(1, min(int(ctx.concurrency or 16), 200, max(1, len(wallets))))
-        # Две независимые выборки на кошелёк.
-        if proxy_count:
-            concurrency = min(concurrency, max(1, proxy_count // 2))
+        concurrency = max(1, min(int(ctx.concurrency or 16), len(wallets) or 1, default_concurrency(proxy_count)))
         if logger:
             logger.info(f"Checking {len(wallets)} EVM wallets with {proxy_count} distinct proxies "
                         f"({concurrency} wallets at a time)…")
         semaphore = asyncio.Semaphore(concurrency)
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="evm-wallet")
+        stop = self._stop_event
 
         async def _check(addr: str) -> Result:
-            async with semaphore:
-                if self._stop_event.is_set():
-                    return Result(item=addr, status=ResultStatus.ERROR, error="Stopped")
-                return await loop.run_in_executor(
-                    executor, _check_wallet_sync, addr, rotator, self._stop_event
-                )
+            result = Result(item=addr, status=ResultStatus.ERROR, error="Stopped")
+            for attempt in range(2):
+                if attempt:
+                    # Пауза вне семафора: слот занимают другие кошельки.
+                    for _ in range(RECHECK_DELAY_SEC * 2):
+                        if stop.is_set():
+                            return result
+                        await asyncio.sleep(0.5)
+                async with semaphore:
+                    if stop.is_set():
+                        return result
+                    result = await loop.run_in_executor(executor, _check_wallet_sync, addr, rotator, stop)
+                if result.status == ResultStatus.OK or rotator.is_empty():
+                    break
+            return result
 
         tasks = [asyncio.create_task(_check(addr)) for addr in wallets]
         try:
             for fut in asyncio.as_completed(tasks):
-                if self._stop_event.is_set():
-                    fut.close()  # as_completed yields coroutines; close unawaited one
+                if stop.is_set():
                     break
                 result = await fut
-                if self._stop_event.is_set():
+                if stop.is_set():
                     break
                 detail = result.data.pop("_detail", {})
                 self._results.append(result)

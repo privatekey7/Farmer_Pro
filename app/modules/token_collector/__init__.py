@@ -12,7 +12,7 @@ from app.core.base_module import BaseModule
 from app.core.logger import SUCCESS
 from app.core.models import RunContext, Result, ResultStatus, ColumnDef
 from app.integrations.lifi_client import (
-    LiFiClient, DEBANK_TO_CHAIN_ID, LiFiChainRegistry,
+    LiFiClient, DEBANK_TO_CHAIN_ID,
 )
 from app.integrations.relay_client import RelayClient
 from app.integrations.rpc_resolver import RpcResolver

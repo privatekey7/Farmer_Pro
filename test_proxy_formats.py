@@ -199,7 +199,7 @@ class ProxyTransportTest(unittest.TestCase):
 
 class ProxyDetailsTest(unittest.TestCase):
     def test_full_detail_is_in_a_resizable_cells_tooltip(self):
-        app = QApplication.instance() or QApplication([])
+        _app = QApplication.instance() or QApplication([])
         module = ProxyCheckerModule()
         table = ResultsTable()
         table.resize(1360, 400)

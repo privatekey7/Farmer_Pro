@@ -2,7 +2,6 @@ from __future__ import annotations
 import csv
 import json
 from abc import ABC, abstractmethod
-from pathlib import Path
 import openpyxl
 from app.core.models import Result, ResultStatus
 

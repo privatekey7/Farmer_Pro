@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
-    QLabel, QLineEdit, QFileDialog, QPushButton,
+    QLabel, QFileDialog, QPushButton,
     QCheckBox, QDoubleSpinBox, QSpinBox, QScrollArea, QFrame,
 )
 
@@ -446,12 +446,12 @@ class CollectorConfigWidget(QWidget):
         elif fmt == "xlsx":
             try:
                 import openpyxl
-                from openpyxl.styles import Font, PatternFill, Alignment
+                from openpyxl.styles import Font
             except ImportError:
                 import subprocess, sys
                 subprocess.check_call([sys.executable, "-m", "pip", "install", "openpyxl"])
                 import openpyxl
-                from openpyxl.styles import Font, PatternFill, Alignment
+                from openpyxl.styles import Font
             wb = openpyxl.Workbook()
 
             # ── Sheet 1: Summary ──────────────────────────────────────────

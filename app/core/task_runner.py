@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, Signal, QObject
 
-from app.core.models import Result, RunContext
+from app.core.models import RunContext
 from app.core.base_module import BaseModule
 
 if TYPE_CHECKING:

@@ -7,12 +7,11 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QIcon, QColor, QPainter
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QPushButton, QLabel, QSizePolicy,
+    QWidget, QVBoxLayout, QPushButton, QLabel,
 )
 
 from app import __version__
 from app.core.base_module import BaseModule
-from app.i18n import tr, i18n
 
 _ICONS_DIR = Path(__file__).parent / "theme" / "icons"
 

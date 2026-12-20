@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import urlsplit
 
 import curl_cffi.requests as cffi_requests
-from curl_cffi.requests.exceptions import SSLError
 
 IMPERSONATE = "chrome124"
 _MAX_IDLE_PER_KEY = 32
@@ -106,10 +106,12 @@ def request(method: str, url: str, proxy: str | None, **kw: Any) -> cffi_request
     except Exception as e:
         if proxy and _is_proxy_failure(e):
             raise ProxyDead(proxy, f"прокси недоступен: {str(e)[:120]}") from e
-        if proxy and ("CONNECT tunnel failed, response 403" in str(e) or isinstance(e, SSLError)):
+        # Блокируется только явный запрет прокси (CONNECT 403). Сбой TLS через
+        # прокси разовый: раньше он блокировал пару «прокси + хост» на 60 с и
+        # давал сотни ложных отказов Rabby за прогон.
+        if proxy and "CONNECT tunnel failed, response 403" in str(e):
             key = _destination_key(url, proxy)
-            reason = f"{key[1]}: " + (
-                "TLS failure" if isinstance(e, SSLError) else "proxy CONNECT 403")
+            reason = f"{key[1]}: proxy CONNECT 403"
             with _BLOCKED_LOCK:
                 _BLOCKED[key] = (time.monotonic() + _BLOCKED_TTL, reason)
             raise DestinationUnavailable(reason) from e
