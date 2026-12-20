@@ -6,6 +6,20 @@
 
 ## Русский
 
+### Версия 1.1.2 - 20.12.2026
+
+#### EVM Balance Checker снова работает
+Проверка почти всех кошельков заканчивалась статусами `unverified` и ошибками. Причина на стороне Rabby: главный запрос токенов он теперь ограничивает для всех сразу и часто отвечает ошибкой 429, а общий баланс и списки DeFi нередко приходят с чужими суммами. Программа под это переделана.
+
+- Ошибка 429 от Rabby больше не валит проверку: запрос через секунду повторяется сам.
+- Токены берутся из двух независимых запросов через разные прокси, количество каждого сверяется с блокчейном.
+- Позиция в DeFi учитывается, только если Rabby показал её дважды и отдельный запрос по протоколу дал ту же сумму. Если в списке нашлась чужая позиция, весь список отбрасывается.
+- Hyperliquid, Lighter и Polymarket по-прежнему берутся напрямую из их API.
+- В колонке Note написано, почему у кошелька статус `unverified`.
+- Кошельки с `unverified` и ошибкой перепроверяются в конце прогона.
+
+На 243 кошельках через 100 прокси: все со статусом OK, около полутора минут на прогон, два прогона подряд совпали до цента. До исправления из 60 кошельков подтверждались только 5.
+
 ### Версия 1.1.1 — 26.09.2026
 
 #### EVM Balance Checker — исправления
@@ -80,6 +94,20 @@ pip install -r requirements.txt
 ---
 
 ## English
+
+### Version 1.1.2 - 20.12.2026
+
+#### EVM Balance Checker works again
+Almost every wallet ended up `unverified` or with an error. The cause is on Rabby's side: it now rate-limits the main token request for everyone and often answers 429, while the total balance and DeFi lists often come back with someone else's numbers. The checker was rebuilt around that.
+
+- A 429 from Rabby no longer fails the check: the request is retried after a second.
+- Tokens come from two independent requests through different proxies; every amount is checked on-chain.
+- A DeFi position counts only if Rabby returns it twice and a separate protocol request gives the same value. If a list contains a foreign position, the whole list is dropped.
+- Hyperliquid, Lighter and Polymarket still come straight from their own APIs.
+- The Note column says why a wallet is `unverified`.
+- `unverified` and failed wallets are rechecked at the end of the run.
+
+243 wallets through 100 proxies: all OK, about a minute and a half per run, two runs in a row matched to the cent. Before the fix only 5 of 60 wallets were confirmed.
 
 ### Version 1.1.1 — 26.09.2026
 

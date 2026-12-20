@@ -4,7 +4,6 @@ import asyncio
 import logging
 import random
 import threading
-import time
 from decimal import Decimal
 from typing import Any
 
@@ -606,7 +605,7 @@ async def retry_gasless_swaps(
     Не вызывает Rabby — использует список токенов из gasless_chains.
     Возвращает {chains_processed, tokens_swapped, swaps_attempted, total_usd, ops}.
     """
-    from app.integrations.lifi_client import DEBANK_TO_CHAIN_ID, LiFiNoRouteError
+    from app.integrations.lifi_client import LiFiNoRouteError
     from app.modules.token_collector._signer import (
         sign_and_send, ensure_erc20_approval, InsufficientFundsError, TransactionReverted,
     )

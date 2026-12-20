@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
     QLabel, QPushButton, QStackedWidget, QProgressBar,
 )
-from PySide6.QtCore import Qt, QTimer, QUrl, QSettings
+from PySide6.QtCore import Qt, QUrl, QSettings
 from PySide6.QtGui import QDesktopServices, QShortcut, QKeySequence
 
 from app import __version__

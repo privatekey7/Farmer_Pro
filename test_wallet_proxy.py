@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from PySide6.QtWidgets import QApplication
@@ -38,7 +38,7 @@ class ProxyRotatorTest(unittest.TestCase):
 
 class EvmWalletProxyTest(unittest.TestCase):
     def test_rejected_proxy_returns_error_without_waiting_for_wallet_recheck(self):
-        app = QApplication.instance() or QApplication([])
+        _app = QApplication.instance() or QApplication([])
         module = EvmBalanceCheckerModule()
         view = module.get_config_widget()
         address = "0x" + "a" * 40
@@ -59,14 +59,17 @@ class EvmWalletProxyTest(unittest.TestCase):
             context = RunContext(items=[], proxies=[proxy], rpc_urls=[], concurrency=1)
             return [result async for result in module.run(context)]
 
-        with patch("app.integrations.balance_verifier._fetch_snapshot",
-                   side_effect=ProxyDead(proxy.to_url(), "Proxy authentication rejected (407)")) as fetch:
+        dead = ProxyDead(proxy.to_url(), "Proxy authentication rejected (407)")
+        client = Mock(**{"get_cache_token_list.side_effect": dead,
+                         "get_complex_protocol_list.side_effect": dead})
+        with patch("app.integrations.balance_verifier.RabbyClient", return_value=client), \
+                patch("app.integrations.balance_verifier._appchain_sources", return_value={}):
             (result,) = asyncio.run(asyncio.wait_for(run(), timeout=5))
 
         self.assertEqual(result.item, address)
         self.assertEqual(result.status, ResultStatus.ERROR)
         self.assertIn("407", result.error)
-        self.assertLessEqual(fetch.call_count, 2)
+        self.assertLessEqual(client.get_cache_token_list.call_count, 2)
 
 
 class ProxyCheckerTest(unittest.IsolatedAsyncioTestCase):

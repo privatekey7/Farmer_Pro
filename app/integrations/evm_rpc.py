@@ -2,7 +2,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from web3 import Web3
-from app.core.retry import retry
 
 
 class EvmRpcClient:

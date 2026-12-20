@@ -5,7 +5,6 @@ from PySide6.QtWidgets import (
     QPushButton, QLineEdit, QStackedWidget,
 )
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
-from PySide6.QtCore import Qt
 
 from app.ui.widgets.empty_state import EmptyState
 from app.i18n import tr, i18n

@@ -4,7 +4,6 @@ import asyncio
 import logging
 import random
 import threading
-import time
 from typing import Any
 
 from app.core.logger import SUCCESS
@@ -335,8 +334,6 @@ async def bridge_native(
     целевым сетям, а на биржу уходили только из одной.
     """
     from app.integrations.lifi_client import LiFiNoRouteError
-    from app.integrations.relay_client import RelayNoRouteError
-    from app.modules.token_collector._signer import SEND_ALL_MAX_FEE_PCT, sign_and_send, TransactionReverted
 
     loop = asyncio.get_running_loop()
 
@@ -752,7 +749,6 @@ async def refuel_chain(
     ops (если передан) пополняется записью об отправленном refuel: сумма в USD
     по donor_price_usd, хэш и статус (SENT → ARRIVED / TIMEOUT).
     """
-    from app.modules.token_collector._signer import SEND_ALL_MAX_FEE_PCT, TransactionReverted, sign_and_send
 
     REFUEL_TIMEOUT_SEC = 3 * 60  # 3 минуты
     POLL_INTERVAL = 10
@@ -916,7 +912,7 @@ async def send_to_exchange(
 
     try:
         from web3 import Web3
-        from app.modules.token_collector._signer import SWAP_MAX_FEE_PCT, sign_and_send
+        from app.modules.token_collector._signer import sign_and_send
 
         # Адрес из файла субаккаунтов может быть в нижнем регистре: подпись его
         # нормализовала, а estimate_gas — нет, и перевод падал
