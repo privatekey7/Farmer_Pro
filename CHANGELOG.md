@@ -6,6 +6,13 @@
 
 ## Русский
 
+### Версия 1.1.4 - 22.12.2026
+
+#### Collector: исправления
+- Если сеть уже приняла перевод, но ответила ошибкой «nonce too low», программа больше не отправляет его второй раз.
+- При отправке на биржу деньги собираются и из остальных выбранных целевых сетей. Раньше они оставались на месте.
+- Кошелёк, остановленный до перевода на биржу, показывается с ошибкой, а не как OK. Его нужно запустить ещё раз.
+
 ### Версия 1.1.3 - 22.12.2026
 
 - **EVM Balance**: кошельки в таблице и в экспорте идут в том же порядке, что и в вашем файле. Скорость проверки прежняя.
@@ -98,6 +105,13 @@ pip install -r requirements.txt
 ---
 
 ## English
+
+### Version 1.1.4 - 22.12.2026
+
+#### Collector fixes
+- If the network has already accepted a transfer but answers "nonce too low", it is no longer sent a second time.
+- When sending to an exchange, funds on the other selected target chains are collected too. Before, they stayed where they were.
+- A wallet stopped before the exchange transfer is shown as an error, not OK. It needs another run.
 
 ### Version 1.1.3 - 22.12.2026
 

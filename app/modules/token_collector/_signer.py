@@ -54,6 +54,10 @@ SWAP_MAX_FEE_PCT = 200
 MIN_MAX_FEE_PCT = 110
 SEND_ALL_MAX_FEE_PCT = MIN_MAX_FEE_PCT
 
+# Поиск уже принятой tx при «nonce too low»: ноды догоняют друг друга за секунды.
+TX_LOOKUP_ATTEMPTS = 4
+TX_LOOKUP_DELAY_SEC = 2.0
+
 # Ожидание подтверждения. web3.wait_for_transaction_receipt опрашивает RPC
 # каждые 0.1 с — publicnode в ответ отдаёт 403, и транзакция считалась
 # «pending»: пропускались и успешные свопы, и откаты. Опрос раз в 2 с,
@@ -158,6 +162,30 @@ def _rebroadcast(chain_id: int, raw_hex: str, tx_hex: str, proxy: str | None) ->
     except Exception as e:
         s = str(e).lower()
         return "already known" in s or "known transaction" in s or "nonce too low" in s
+
+
+def _signed_tx_known(w3: Web3, chain_id: int, tx_hex: str, proxy: str | None) -> bool:
+    """Приняла ли сеть tx с этим хэшем (мемпул или блок): текущий RPC, затем другие ноды.
+
+    Отставшая нода отвечает «не найдена» и на принятую tx, поэтому спрашиваем
+    несколько раз: ложное «нет» привело бы ко второй отправке тех же денег.
+    """
+    from app.integrations import onchain
+
+    for attempt in range(TX_LOOKUP_ATTEMPTS):
+        if attempt:
+            time.sleep(TX_LOOKUP_DELAY_SEC)
+        try:
+            if w3.eth.get_transaction(tx_hex):
+                return True
+        except Exception:
+            pass
+        try:
+            if onchain.call(int(chain_id), "eth_getTransactionByHash", [tx_hex], proxy):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _to_int(v: Any) -> int:
@@ -442,6 +470,16 @@ def sign_and_send(
             break
         except Exception as e:
             e_str = str(e)
+            if "already known" in e_str.lower() or (
+                "nonce too low" in e_str and _signed_tx_known(
+                    w3, tx["chainId"], _hex(signed.hash), getattr(w3, "farmer_proxy", None),
+                )
+            ):
+                # Нода уже приняла ЭТУ tx (повтор через балансировщик RPC), nonce не
+                # устарел. Новая подпись со следующим nonce отправила бы деньги дважды.
+                logger.warning("Tx %s is already in the network — waiting for it", _hex(signed.hash))
+                tx_hash = signed.hash
+                break
             if "nonce too low" in e_str and _attempt < 2:
                 tx["nonce"] = w3.eth.get_transaction_count(address, "latest")
                 logger.warning("Nonce too low, retrying with nonce=%d (attempt %d)", tx["nonce"], _attempt + 2)
