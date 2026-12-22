@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from bisect import bisect_right
+
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QLineEdit, QPushButton, QHeaderView, QLabel, QComboBox, QStackedWidget,
@@ -158,7 +160,12 @@ class ResultsTable(QWidget):
         return str(value)
 
     def add_row(self, result: Result) -> None:
-        self._results.append(result)
+        # Строка с order встаёт на своё место из входного файла, остальные — в конец.
+        row = len(self._results)
+        if result.order is not None:
+            row = bisect_right(self._results, result.order,
+                               key=lambda r: r.order if r.order is not None else -1)
+        self._results.insert(row, result)
         self._stack.setCurrentIndex(1)  # show table
 
         if not self._schema and (
@@ -169,7 +176,6 @@ class ResultsTable(QWidget):
             self._table.setColumnCount(len(self._columns))
             self._table.setHorizontalHeaderLabels(self._columns)
 
-        row = self._table.rowCount()
         self._table.insertRow(row)
         row_data = {"item": result.item, "status": result.status.value}
         row_data.update(result.data)

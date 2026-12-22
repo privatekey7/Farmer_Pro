@@ -9,6 +9,7 @@ from app.core.models import ProxyConfig, Result, ResultStatus, RunContext
 from app.integrations import balance_verifier as verifier, http_pool, polymarket_client as polymarket, rabby_client
 from app.integrations.proxy_utils import ProxyRotator
 from app.modules import evm_balance_checker as evm
+from app.ui.results_table import ResultsTable
 
 
 ADDRESS = "0x" + "a" * 40
@@ -275,3 +276,12 @@ class EvmProgressTest(unittest.IsolatedAsyncioTestCase):
                 await results.aclose()
         self.assertCountEqual([result.item for result in [first, *rest]], wallets)
         logger.info.assert_called_with("EVM wallets checked: 245/245")
+        # Готовы вразнобой, но таблица и экспорт — в порядке файла кошельков.
+        self.assertNotEqual([result.item for result in [first, *rest]], wallets)
+        self.assertEqual([result.item for result in module.get_results()], wallets)
+        table = ResultsTable()
+        table.set_schema(module.column_schema())
+        for result in [first, *rest]:
+            table.add_row(result)
+        self.assertEqual([table._table.item(row, 0).text() for row in range(245)], wallets)
+        self.assertEqual([result.item for result in table.snapshot()], wallets)

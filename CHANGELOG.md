@@ -6,6 +6,10 @@
 
 ## Русский
 
+### Версия 1.1.3 - 22.12.2026
+
+- **EVM Balance**: кошельки в таблице и в экспорте идут в том же порядке, что и в вашем файле. Скорость проверки прежняя.
+
 ### Версия 1.1.2 - 20.12.2026
 
 #### EVM Balance Checker снова работает
@@ -94,6 +98,10 @@ pip install -r requirements.txt
 ---
 
 ## English
+
+### Version 1.1.3 - 22.12.2026
+
+- **EVM Balance**: wallets in the table and in the export follow the order of your file. The check is as fast as before.
 
 ### Version 1.1.2 - 20.12.2026
 
