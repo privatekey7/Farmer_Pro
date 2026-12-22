@@ -17,6 +17,9 @@ BRIDGE_TIMEOUT_SEC = 30 * 60
 EXCHANGE_PREP_ATTEMPTS = 3
 EXCHANGE_RETRY_SLEEP = 2.0
 
+# Сколько нод спросить о балансе целевой сети до отправки бриджа.
+PRE_BALANCE_ATTEMPTS = 3
+
 # Бридж только если отправляемая сумма ≥ BRIDGE_MIN_VALUE_RATIO × ожидаемой
 # комиссии. Раньше с eth ушло $0.022 при газе $0.077.
 BRIDGE_MIN_VALUE_RATIO = 3
@@ -170,6 +173,24 @@ def _sum_gas_costs(w3: Any, txs: list[dict], l1_fees: list[int]) -> tuple[int, i
     return reserve, expected
 
 
+async def _read_balance(
+    loop: asyncio.AbstractEventLoop, rpc_resolver: Any, chain_id: int, address: str,
+) -> tuple[Any, int]:
+    """(w3, баланс) с переходом на другую ноду при сбое; не вышло — исключение.
+
+    Нужен до отправки бриджа: раньше непрочитанный баланс считался нулём, и
+    деньги, которые уже лежали в целевой сети, принимались за пришедшие.
+    """
+    w3 = await loop.run_in_executor(None, rpc_resolver.get_web3, chain_id)
+    for _ in range(PRE_BALANCE_ATTEMPTS - 1):
+        try:
+            return w3, await loop.run_in_executor(None, w3.eth.get_balance, address)
+        except Exception as e:
+            logger.warning("[Wallet %s] Balance check error on chain %s: %s — rotating RPC", address[:10], chain_id, e)
+            w3 = await loop.run_in_executor(None, rpc_resolver.rotate, chain_id)
+    return w3, await loop.run_in_executor(None, w3.eth.get_balance, address)
+
+
 async def _send_tx_sequence(
     loop: asyncio.AbstractEventLoop, w3: Any, txs: list[dict], private_key: str, address: str,
     ops: list[dict] | None, chain_label: str,
@@ -179,8 +200,11 @@ async def _send_tx_sequence(
     Последняя — основная (весь баланс минус газ, потолок ×1.1).
 
     Возвращает (хэш последней отправленной tx, статус ошибки | None при успехе).
+    UNKNOWN — сбой при отправке основной tx: ушла она или нет, неизвестно.
     """
-    from app.modules.token_collector._signer import SEND_ALL_MAX_FEE_PCT, TransactionReverted, sign_and_send
+    from app.modules.token_collector._signer import (
+        SEND_ALL_MAX_FEE_PCT, InsufficientFundsError, TransactionReverted, sign_and_send,
+    )
 
     for i, tx in enumerate(txs):
         last = i == len(txs) - 1
@@ -196,11 +220,14 @@ async def _send_tx_sequence(
             logger.warning("[Wallet %s] Tx reverted (step %d/%d): %s", address[:10], i + 1, len(txs), e.tx_hash)
             return e.tx_hash, "TX_REVERTED"
         except Exception as e:
-            if "-32000" in str(e):
+            if "-32000" in str(e) or isinstance(e, InsufficientFundsError):
                 logger.warning("[Wallet %s] Tx rejected by node (step %d/%d): %s",
                                address[:10], i + 1, len(txs), str(e)[:160])
                 return None, "NODE_REJECTED"
-            raise
+            logger.error("[Wallet %s] Error while sending tx (step %d/%d): %s",
+                         address[:10], i + 1, len(txs), str(e)[:160])
+            # Сбой на approve: основная tx не отправлялась, деньги на месте.
+            return None, "UNKNOWN" if last else "FAILED"
         if last:
             return tx_hash, None
         if ops is not None:
@@ -328,6 +355,8 @@ async def bridge_native(
     ШАГ 3: бридж нативного токена из src_chain_id в tgt_chain_id.
     Возвращает (bridge_tx, bridge_status, tgt_chain_id, sent_usd).
     sent_usd — USD-стоимость отправленной суммы при статусе COMPLETED, иначе 0.0.
+    Исключение отсюда означает, что основная транзакция не отправлялась: всё, что
+    может упасть после отправки, превращается в статус (UNKNOWN / SENT).
 
     tgt_chain_id выбирается ОДИН раз на кошелёк (вызывающим): раньше здесь
     был random.choice на каждую исходную сеть — средства расходились по разным
@@ -619,18 +648,14 @@ async def bridge_native(
         return None, "INSUFFICIENT", tgt_chain_id, 0.0
 
     # Снимаем баланс на destination chain ДО отправки tx (Relay доставляет за секунды!)
-    pre_balance = 0
     try:
-        w3_tgt = rpc_resolver.get_web3(tgt_chain_id)
-        pre_balance = await loop.run_in_executor(None, w3_tgt.eth.get_balance, address)
+        _, pre_balance = await _read_balance(loop, rpc_resolver, tgt_chain_id, address)
     except Exception as e:
-        logger.warning("[Wallet %s] Could not get pre-bridge balance on chain %s: %s", address[:10], tgt_chain_id, e)
-
-    tx_hash, fail_status = await _send_tx_sequence(
-        loop, w3, final_txs, private_key, address, ops, chain_label=str(src_chain_id),
-    )
-    if fail_status:
-        return tx_hash, fail_status, tgt_chain_id, 0.0
+        logger.warning(
+            "[Wallet %s] Bridge not sent: balance on destination chain %s is unavailable (%s)",
+            address[:10], tgt_chain_id, e,
+        )
+        return None, "NO_RPC", tgt_chain_id, 0.0
 
     # Ожидаемый минимум поступления (50% от quoted toAmountMin — консервативный порог).
     # Обе ветки — по ФИНАЛЬНОЙ котировке (по ней ушла tx); у Relay раньше бралась
@@ -640,6 +665,12 @@ async def bridge_native(
     else:
         to_amount_min = int(final_quote.get("details", {}).get("currencyOut", {}).get("minimumAmount", 0) or 0)
     expected_min = int(to_amount_min * 0.5) if to_amount_min > 0 else 1
+
+    tx_hash, fail_status = await _send_tx_sequence(
+        loop, w3, final_txs, private_key, address, ops, chain_label=str(src_chain_id),
+    )
+    if fail_status:
+        return tx_hash, fail_status, tgt_chain_id, 0.0
 
     logger.info(
         "[Wallet %s] Bridge tx: %s | pre_balance=%d expected_min=%d wei",
@@ -807,26 +838,24 @@ async def refuel_chain(
         return False
 
     # Снимаем pre_balance на tgt_chain ДО отправки
-    pre_balance = 0
     try:
-        w3_tgt = rpc_resolver.get_web3(tgt_chain_id)
-        pre_balance = await loop.run_in_executor(None, w3_tgt.eth.get_balance, address)
+        w3_tgt, pre_balance = await _read_balance(loop, rpc_resolver, tgt_chain_id, address)
     except Exception as e:
-        logger.warning("[Refuel] Could not get pre-balance on chain %s: %s", tgt_chain_id, e)
+        logger.warning("[Refuel] Not sent: balance on chain %s is unavailable (%s)", tgt_chain_id, e)
+        return False
 
     label = route_label or f"{donor_chain_id} → {tgt_chain_id}"
-    try:
-        tx_hash, fail_status = await _send_tx_sequence(
-            loop, w3_donor, refuel_txs, private_key, address, ops, chain_label=label,
-        )
-    except Exception as e:
-        logger.warning("[Refuel] Failed to send refuel tx: %s", e)
-        return False
+    tx_hash, fail_status = await _send_tx_sequence(
+        loop, w3_donor, refuel_txs, private_key, address, ops, chain_label=label,
+    )
     if fail_status:
-        # refuel, откатившийся on-chain, тоже попадает в список операций
-        if ops is not None and tx_hash and fail_status == "TX_REVERTED" and len(refuel_txs) == 1:
-            ops.append({"type": "refuel", "chain": label, "detail": "gas", "usd": 0.0,
-                        "tx": tx_hash, "status": "REVERTED"})
+        # refuel, откатившийся on-chain, тоже попадает в список операций; UNKNOWN —
+        # чтобы вызывающий не отправил второй refuel, пока судьба первого неизвестна
+        if ops is not None and (
+            fail_status == "UNKNOWN" or (tx_hash and fail_status == "TX_REVERTED" and len(refuel_txs) == 1)
+        ):
+            ops.append({"type": "refuel", "chain": label, "detail": "gas", "usd": 0.0, "tx": tx_hash or "",
+                        "status": "UNKNOWN" if fail_status == "UNKNOWN" else "REVERTED"})
         logger.warning("[Refuel] Refuel not sent/failed (%s): %s", fail_status, tx_hash)
         return False
 

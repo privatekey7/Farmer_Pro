@@ -7,6 +7,7 @@ import httpx
 
 from app.core.base_module import BaseModule
 from app.core.models import RunContext, Result, ResultStatus, ProxyConfig, ColumnDef
+from app.core.task_results import STOPPED_ERROR, completed_results
 from app.integrations.pixelscan_client import check_quality
 
 # Одновременных проверок. Без батчей: новый прокси стартует, как только
@@ -17,7 +18,7 @@ CONCURRENCY = 100
 async def _check_proxy_async(proxy: ProxyConfig, stop_event: threading.Event) -> Result:
     proxy_type = proxy.protocol.upper()
     if stop_event.is_set():
-        detail = "Stopped"
+        detail = STOPPED_ERROR
     else:
         try:
             data = await check_quality(proxy)
@@ -76,24 +77,18 @@ class ProxyCheckerModule(BaseModule):
 
         semaphore = asyncio.Semaphore(CONCURRENCY)
 
-        async def _limited(proxy: ProxyConfig) -> Result:
+        async def _limited(idx: int, proxy: ProxyConfig) -> Result:
             async with semaphore:
-                return await _check_proxy_async(proxy, self._stop_event)
+                result = await _check_proxy_async(proxy, self._stop_event)
+                result.order = idx
+                return result
 
-        tasks = [asyncio.create_task(_limited(p)) for p in proxies]
+        tasks = [asyncio.create_task(_limited(i, p)) for i, p in enumerate(proxies)]
         alive = 0
-        try:
-            # Результаты — по мере готовности: таблица и прогресс не ждут медленных.
-            for fut in asyncio.as_completed(tasks):
-                if self._stop_event.is_set():
-                    fut.close()  # as_completed yields coroutines; close unawaited one
-                    break
-                result = await fut
-                alive += result.status == ResultStatus.OK
-                yield result
-        finally:
-            for t in tasks:
-                t.cancel()
+        # Результаты — по мере готовности: таблица и прогресс не ждут медленных.
+        async for result in completed_results(tasks, self._stop_event):
+            alive += result.status == ResultStatus.OK
+            yield result
         if logger and not self._stop_event.is_set():
             logger.info(f"Done: {alive} alive, {total - alive} dead")
 

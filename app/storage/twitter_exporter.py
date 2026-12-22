@@ -14,7 +14,7 @@ class TwitterExportConfig:
 
 
 class TwitterExporter:
-    _COLUMNS = ["token", "username", "account_status"]
+    _COLUMNS = ["token", "username", "account_status", "detail"]
 
     def build(
         self,
@@ -30,6 +30,7 @@ class TwitterExporter:
                 "token":          r.item,
                 "username":       r.data.get("username") or "",
                 "account_status": account_status,
+                "detail":         r.data.get("detail", ""),
             })
         return rows
 

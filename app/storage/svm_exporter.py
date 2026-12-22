@@ -17,7 +17,7 @@ class SvmExportConfig:
 
 class SvmExporter:
     _SECTION_COLUMNS = {
-        "summary": ["address", "sol_balance", "sol_usd", "total_usd", "tokens", "status"],
+        "summary": ["address", "sol_balance", "sol_usd", "total_usd", "tokens", "status", "detail"],
         "tokens":  ["address", "symbol", "mint", "amount", "price", "value"],
     }
     _SECTION_LABELS = {"summary": "Summary", "tokens": "Tokens"}
@@ -39,6 +39,7 @@ class SvmExporter:
                     "total_usd":   r.data.get("total_usd", ""),
                     "tokens":      r.data.get("tokens", ""),
                     "status":      r.status.value,
+                    "detail":      r.data.get("detail", ""),
                 })
 
             if r.status != ResultStatus.OK or not config.tokens:

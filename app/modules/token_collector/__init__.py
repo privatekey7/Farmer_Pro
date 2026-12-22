@@ -34,19 +34,58 @@ REFUEL_MIN_VALUE_RATIO = 3
 # отклонила при отправке) — это «попытка». BELOW_MIN / INSUFFICIENT / NO_QUOTE /
 # NO_ROUTE / NO_RPC — бридж не пытался отправляться (пыль, нет маршрута).
 # Реальная попытка бриджа, которая не удалась (в отличие от пропуска).
-_BRIDGE_FAILED_STATUSES = ("NODE_REJECTED", "TX_REVERTED", "TIMEOUT", "REFUNDED")
+_BRIDGE_FAILED_STATUSES = ("NODE_REJECTED", "TX_REVERTED", "TIMEOUT", "REFUNDED", "UNKNOWN", "FAILED")
 
 _BRIDGE_ATTEMPT_STATUSES = (
-    "COMPLETED", "SENT", "PARTIAL", "REFUNDED", "TIMEOUT", "TX_REVERTED", "NODE_REJECTED", "STOPPED",
+    "COMPLETED", "SENT", "PARTIAL", "REFUNDED", "TIMEOUT", "TX_REVERTED", "NODE_REJECTED", "STOPPED", "UNKNOWN",
 )
+
+# Деньги могли уйти из исходной сети, но в целевой их ещё нет. Перевод на биржу
+# сейчас отправил бы неполную сумму.
+_BRIDGE_IN_FLIGHT_STATUSES = ("SENT", "TIMEOUT", "STOPPED", "UNKNOWN")
+
+# Почему деньги остались в исходной сети — для колонки Note. Пыль (BELOW_MIN,
+# NOT_WORTH, INSUFFICIENT) сюда не входит: её пропускают намеренно.
+_BRIDGE_NOTES = {
+    "NO_QUOTE": "no bridge quote",
+    "NO_RPC": "network node unavailable",
+    "FAILED": "bridge error",
+    "NODE_REJECTED": "rejected by the network",
+    "TX_REVERTED": "bridge transaction reverted",
+    "REFUNDED": "bridge refunded",
+    "TIMEOUT": "bridge has not arrived yet",
+    "UNKNOWN": "send result unknown, check the wallet",
+}
+
+# Поля результата свопов, которые нельзя показывать и экспортировать
+# (private_key) или незачем.
+_HIDDEN_SWAP_FIELDS = (
+    "private_key", "address", "chains_processed", "chains_skipped", "ops", "swaps_attempted", "gasless_chains",
+)
+
+
+def _bridge_notes(bridge_ops: list[dict]) -> list[str]:
+    """«arb: no bridge quote» по каждой сети, из которой деньги не дошли."""
+    return [f"{op['src']}: {_BRIDGE_NOTES[op['status']]}" for op in bridge_ops if op["status"] in _BRIDGE_NOTES]
+
+
+def _refuel_in_flight(ops: list[dict]) -> bool:
+    """Последний refuel ушёл (или мог уйти), но ещё не пришёл."""
+    return bool(ops) and ops[-1]["type"] == "refuel" and ops[-1]["status"] in ("SENT", "TIMEOUT", "UNKNOWN")
+
+
+def _error_result(item: str, error: str) -> Result:
+    return Result(item=item, status=ResultStatus.ERROR, data={"detail": error}, error=error)
 
 
 def _wallet_status(
     bridge_ops: list[dict], ops: list[dict], swaps_ok: int, exchange_tx: str | None, exchange_failed: bool,
+    exchange_wanted: bool = False,
 ) -> tuple[ResultStatus, str | None]:
     """Итоговый статус кошелька — по тому, что реально произошло (одна функция на все пути).
 
-    ERROR — упал перевод на биржу, либо были только неудачные попытки (бридж/своп);
+    ERROR — упал перевод на биржу, он пропущен из-за бриджа в пути, либо были
+            только неудачные попытки (бридж/своп);
     OK    — прошёл хотя бы один бридж, своп или перевод на биржу;
     SKIP  — делать было нечего: пыль, нет маршрута, нет RPC у сети с пылью.
     Раньше статус брался по «лучшему» статусу бриджа, а свопы не учитывались.
@@ -54,6 +93,10 @@ def _wallet_status(
     if exchange_failed:
         # Перевод на биржу — цель прогона: его провал не может быть «OK»
         return ResultStatus.ERROR, "exchange transfer failed"
+    in_flight = [op["src"] for op in bridge_ops if op["status"] in _BRIDGE_IN_FLIGHT_STATUSES]
+    if exchange_wanted and in_flight and not exchange_tx:
+        # Удачный своп не делает прогон успешным: на биржу ничего не ушло
+        return ResultStatus.ERROR, f"bridge still in flight from {', '.join(in_flight)}, rerun later"
     bridged = any(op["status"] in ("COMPLETED", "PARTIAL", "SENT") for op in bridge_ops)
     if bridged or swaps_ok or exchange_tx:
         return ResultStatus.OK, None
@@ -129,10 +172,11 @@ class _CollectorSignals(QObject):
 
 class CollectorModule(BaseModule):
     name = "Collector"
+    moves_funds = True
 
     def column_schema(self) -> list[ColumnDef]:
         return [
-            ColumnDef(key="item",                label="Address",       width=200),
+            ColumnDef(key="item",                label="Address",       width=170),
             ColumnDef(key="status",              label="Status"),
             # Swaps / Bridges — «успешно/попыток»: попытка = реально отправленная tx.
             # Route и Bridge убраны: показывали один (лучший) бридж из нескольких.
@@ -142,6 +186,9 @@ class CollectorModule(BaseModule):
             ColumnDef(key="total_collected_usd",  label="Bridged $",    fmt="${:.2f}", sort_type="numeric"),
             ColumnDef(key="refuel_usd",          label="Refuel $",      fmt="${:.2f}", sort_type="numeric"),
             ColumnDef(key="target",              label="Target"),
+            ColumnDef(key="exchange_usd",        label="Exchange $",    width=110, fmt="${:.2f}", sort_type="numeric",
+                      optional=True),
+            ColumnDef(key="detail",              label="Note",          width=220, align="left", optional=True),
         ]
 
     def __init__(self) -> None:
@@ -327,8 +374,8 @@ class CollectorModule(BaseModule):
             # не с IP пользователя (блокировки по стране; кошельки не связываются по IP).
             wallet_proxy = await loop.run_in_executor(None, _pick_working_proxy, rotator, alive_proxies)
             if wallet_proxy is None:
-                return Result(item=wallet_label, status=ResultStatus.ERROR,
-                              error="No working proxies: on-chain actions go only through proxies"), False
+                return _error_result(
+                    wallet_label, "No working proxies: on-chain actions go only through proxies"), False
             wallet_proxy_url = wallet_proxy.to_url()
             # Все клиенты кошелька — через ОДИН его рабочий прокси: RPC, LI.FI и Relay
             # (раньше LI.FI/Relay шли через первый прокси для всех кошельков, а
@@ -340,7 +387,41 @@ class CollectorModule(BaseModule):
             result_data: dict = {}
             bridge_ops: list[dict] = []
             exchange_tx: str | None = None
+            exchange_failed = False
             total_sent_usd = 0.0
+            swap_result: dict = {}
+            # Все отправленные транзакции кошелька (approve/swap/refuel/bridge/exchange)
+            # — лист Operations в экспорте, 1:1 с историей в Rabby.
+            wallet_ops: list[dict] = []
+            swaps_attempted = 0
+
+            def _fill_result(notes: list[str]) -> None:
+                """Поля строки по тому, что уже произошло. Нужны и при сбое посреди
+                кошелька: раньше терялся весь список отправленных транзакций."""
+                result_data.update({k: v for k, v in swap_result.items() if k not in _HIDDEN_SWAP_FIELDS})
+                # Две разные суммы — две колонки: свопы в нативку и отправленное бриджем.
+                # Раньше одна колонка значила то одно, то другое в зависимости от кошелька.
+                result_data["swapped_usd"] = result_data.pop("total_collected_usd", 0.0)
+                result_data["total_collected_usd"] = round(total_sent_usd, 2)
+                result_data["target"] = name_by_id.get(wallet_tgt_id, str(wallet_tgt_id))
+                ok_swaps = int(result_data.get("tokens_swapped", 0) or 0)
+                result_data["swaps_summary"] = f"{ok_swaps}/{swaps_attempted}" if swaps_attempted else ""
+                # Bridges: успешные / попытки (реально отправленные tx). Сети с пылью
+                # (BELOW_MIN) и без маршрута — не попытки: раньше выходило «4/31».
+                attempts = [op for op in bridge_ops if op["tx"] or op["status"] in _BRIDGE_ATTEMPT_STATUSES]
+                ok_count = sum(1 for op in attempts if op["status"] in ("COMPLETED", "SENT"))
+                result_data["bridge_summary"] = f"{ok_count}/{len(attempts)}" if attempts else ""
+                result_data["refuel_usd"] = round(sum(
+                    op["usd"] for op in wallet_ops
+                    if op["type"] == "refuel" and op["status"] != "REVERTED"
+                ), 2)
+                result_data["exchange_tx"] = exchange_tx or ""
+                if settings.send_to_exchange:
+                    sent = round(sum(op["usd"] for op in wallet_ops if op["type"] == "exchange"), 2)
+                    # Цена неизвестна — пусто, а не «$0.00» при ушедшем переводе
+                    result_data["exchange_usd"] = "" if exchange_tx and not sent else sent
+                result_data["detail"] = "; ".join(notes)
+                result_data["_detail_ops"] = wallet_ops   # полный список — только для экспорта
 
             try:
                 # ШАГ 1-2: балансы (Rabby) + swap
@@ -359,17 +440,14 @@ class CollectorModule(BaseModule):
                 )
 
                 if not swap_result:
-                    return Result(
-                        item=wallet_label,
-                        status=ResultStatus.ERROR,
-                        error="fetch_and_swap failed",
+                    return _error_result(
+                        wallet_label,
+                        "stopped, rerun" if self._stop_event.is_set() else "balances not loaded, rerun later",
                     ), False
 
                 address = swap_result["address"]
                 private_key = swap_result["private_key"]
-                # Все отправленные транзакции кошелька (approve/swap/refuel/bridge/exchange)
-                # — лист Operations в экспорте, 1:1 с историей в Rabby.
-                wallet_ops: list[dict] = list(swap_result.pop("ops", []))
+                wallet_ops = list(swap_result.pop("ops", []))
                 swaps_attempted = int(swap_result.pop("swaps_attempted", 0))
                 logger.info(
                     "[Wallet %s] Target chain: %s",
@@ -477,6 +555,9 @@ class CollectorModule(BaseModule):
                                 refueled.append(gc)
                                 donor_found = True
                                 break
+                            if _refuel_in_flight(wallet_ops):
+                                # Деньги уже в пути: второй донор отправил бы их ещё раз
+                                break
                         if not donor_found:
                             logger.info(
                                 "[Wallet %s] No suitable donor to refuel chain %s",
@@ -511,16 +592,6 @@ class CollectorModule(BaseModule):
                                 swap_result.get("total_collected_usd", 0.0) + retry_result.get("total_usd", 0.0), 2
                             )
 
-                result_data.update(swap_result)
-                # Удаляем поля избыточные для таблицы
-                for _k in ("private_key", "address", "chains_processed", "chains_skipped"):
-                    result_data.pop(_k, None)
-                # Две разные суммы — две колонки: свопы в нативку и отправленное бриджем.
-                # Раньше одна колонка значила то одно, то другое в зависимости от кошелька.
-                result_data["swapped_usd"] = result_data.pop("total_collected_usd", 0.0)
-                result_data["total_collected_usd"] = 0.0
-                result_data["target"] = name_by_id.get(wallet_tgt_id, str(wallet_tgt_id))
-
                 async def _exchange_step() -> tuple[str | None, bool]:
                     """Перевод на биржу из целевой сети. (tx, упал ли). Средства могут быть
                     уже там (бриджить нечего) — перевод всё равно выполняется; раньше он шёл
@@ -545,19 +616,6 @@ class CollectorModule(BaseModule):
                     failed = any(op["type"] == "exchange" and op["status"] == "FAILED" for op in wallet_ops)
                     return tx, failed
 
-                def _fill_ops_fields() -> None:
-                    ok_swaps = int(result_data.get("tokens_swapped", 0) or 0)
-                    result_data["swaps_summary"] = f"{ok_swaps}/{swaps_attempted}" if swaps_attempted else ""
-                    result_data["refuel_usd"] = round(sum(
-                        op["usd"] for op in wallet_ops
-                        if op["type"] == "refuel" and op["status"] != "REVERTED"
-                    ), 2)
-                    result_data["_detail_ops"] = wallet_ops   # полный список — только для экспорта
-
-                def _stopped_before_exchange() -> bool:
-                    return (settings.send_to_exchange and self._stop_event.is_set()
-                            and not exchange_tx and not exchange_failed)
-
                 chains_processed = swap_result.get("chains_processed", "")
                 processed_keys = _build_processed_bridge_keys(
                     chains_processed=chains_processed,
@@ -565,25 +623,8 @@ class CollectorModule(BaseModule):
                         chains_processed, settings.target_chains, wallet_tgt_id, settings.send_to_exchange,
                     ),
                 )
-                if not processed_keys:
-                    exchange_failed = False
-                    if settings.send_to_exchange and not self._stop_event.is_set():
-                        exchange_tx, exchange_failed = await _exchange_step()
-                        result_data["exchange_tx"] = exchange_tx or ""
-                    status, error = _wallet_status(
-                        [], wallet_ops, int(result_data.get("tokens_swapped") or 0), exchange_tx, exchange_failed,
-                    )
-                    if _stopped_before_exchange():
-                        status, error = _stopped_status(status, error)
-                    _fill_ops_fields()
-                    return Result(
-                        item=address,
-                        status=status,
-                        data=result_data,
-                        error=error,
-                    ), True
 
-                # Бридж из каждой активной сети
+                # Бридж из каждой активной сети (список пуст — деньги уже в целевой)
                 for src_key in processed_keys:
                     if self._stop_event.is_set():
                         break
@@ -592,23 +633,29 @@ class CollectorModule(BaseModule):
                         continue
 
                     # ШАГ 3: бридж
-                    b_tx, b_status, b_tgt_id, b_sent_usd = await bridge_native(
-                        address=address,
-                        private_key=private_key,
-                        lifi_client=lifi_client,
-                        relay_client=relay_client,
-                        rpc_resolver=rpc_resolver,
-                        settings=settings,
-                        lifi_chain_ids=lifi_chain_ids,
-                        relay_chain_ids=relay_chain_ids,
-                        native_token_by_id=native_token_by_id,
-                        relay_native_by_id=relay_native_by_id,
-                        tgt_chain_id=wallet_tgt_id,
-                        src_chain_id=src_chain_id,
-                        gas_prices=gas_prices,
-                        stop_event=self._stop_event,
-                        ops=wallet_ops,
-                    )
+                    try:
+                        b_tx, b_status, b_tgt_id, b_sent_usd = await bridge_native(
+                            address=address,
+                            private_key=private_key,
+                            lifi_client=lifi_client,
+                            relay_client=relay_client,
+                            rpc_resolver=rpc_resolver,
+                            settings=settings,
+                            lifi_chain_ids=lifi_chain_ids,
+                            relay_chain_ids=relay_chain_ids,
+                            native_token_by_id=native_token_by_id,
+                            relay_native_by_id=relay_native_by_id,
+                            tgt_chain_id=wallet_tgt_id,
+                            src_chain_id=src_chain_id,
+                            gas_prices=gas_prices,
+                            stop_event=self._stop_event,
+                            ops=wallet_ops,
+                        )
+                    except Exception as e:
+                        # Сбой до отправки (сбой при отправке — статус UNKNOWN): деньги
+                        # на месте, остальные сети и биржа от него не зависят.
+                        logger.exception("[Wallet %s] Bridge from %s failed: %s", address[:10], src_key, e)
+                        b_tx, b_status, b_tgt_id, b_sent_usd = None, "FAILED", wallet_tgt_id, 0.0
                     total_sent_usd += b_sent_usd
 
                     bridge_ops.append({
@@ -641,8 +688,7 @@ class CollectorModule(BaseModule):
                 # ШАГ 4: отправка на биржу — один раз после всех бриджей. Не ждём
                 # успешного бриджа: на целевой сети могут быть и прежние средства.
                 # Пропускаем только если бридж ещё в пути — иначе ушла бы неполная сумма.
-                exchange_failed = False
-                in_flight = [op["src"] for op in bridge_ops if op["status"] in ("SENT", "TIMEOUT", "STOPPED")]
+                in_flight = [op["src"] for op in bridge_ops if op["status"] in _BRIDGE_IN_FLIGHT_STATUSES]
                 if settings.send_to_exchange and not self._stop_event.is_set():
                     if in_flight:
                         logger.warning(
@@ -652,27 +698,20 @@ class CollectorModule(BaseModule):
                     else:
                         exchange_tx, exchange_failed = await _exchange_step()
 
-                # total_collected_usd = сумма фактически отправленных через бридж средств
-                result_data["total_collected_usd"] = round(total_sent_usd, 2)
-
-                # Bridges: успешные / попытки (реально отправленные tx). Сети с пылью
-                # (BELOW_MIN) и без маршрута — не попытки: раньше выходило «4/31».
-                attempts = [op for op in bridge_ops if op["tx"] or op["status"] in _BRIDGE_ATTEMPT_STATUSES]
-                if attempts:
-                    ok_count = sum(1 for op in attempts if op["status"] in ("COMPLETED", "SENT"))
-                    result_data["bridge_summary"] = f"{ok_count}/{len(attempts)}"
-                else:
-                    result_data["bridge_summary"] = ""
-                _fill_ops_fields()
-                result_data["exchange_tx"] = exchange_tx or ""
-
                 # Статус — по результатам, а не по «лучшему» статусу бриджа: раньше
                 # NO_RPC сети с пылью давал ERROR при успешном переводе на биржу.
                 result_status, result_error = _wallet_status(
-                    bridge_ops, wallet_ops, int(result_data.get("tokens_swapped") or 0), exchange_tx, exchange_failed,
+                    bridge_ops, wallet_ops, int(swap_result.get("tokens_swapped") or 0), exchange_tx, exchange_failed,
+                    exchange_wanted=settings.send_to_exchange,
                 )
-                if _stopped_before_exchange():
+                exchange_missed = settings.send_to_exchange and not exchange_tx and not exchange_failed
+                if exchange_missed and self._stop_event.is_set():
                     result_status, result_error = _stopped_status(result_status, result_error)
+                nothing_sent = "nothing sent to the exchange: balance too low"
+                if exchange_missed and result_status == ResultStatus.OK:
+                    result_status, result_error = ResultStatus.ERROR, nothing_sent
+                notes = [result_error] if result_error else [nothing_sent] if exchange_missed else []
+                _fill_result(notes + _bridge_notes(bridge_ops))
 
                 logger.log(
                     SUCCESS if result_status == ResultStatus.OK else logging.INFO,
@@ -689,10 +728,13 @@ class CollectorModule(BaseModule):
 
             except Exception as e:
                 logger.exception("[Wallet %d] Unexpected error: %s", wallet_idx, e)
+                error = str(e) or type(e).__name__
+                _fill_result([error, *_bridge_notes(bridge_ops)])
                 return Result(
                     item=wallet_label,
                     status=ResultStatus.ERROR,
-                    error=str(e),
+                    data=result_data,
+                    error=error,
                 ), True
 
         queue: asyncio.Queue = asyncio.Queue()

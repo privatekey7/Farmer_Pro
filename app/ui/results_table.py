@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QCursor
 
 from app.core.models import Result, ResultStatus, ColumnDef
 from app.storage.exporters import get_columns, CsvExporter, JsonExporter, XlsxExporter
+from app.ui.module_views._files import save_export
 from app.ui.widgets.empty_state import EmptyState
 from app.i18n import tr, i18n
 
@@ -316,16 +317,16 @@ class ResultsTable(QWidget):
         from PySide6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getSaveFileName(self, tr("save_csv"), "results.csv", "CSV (*.csv)")
         if path:
-            CsvExporter().export(self._filtered_results(), path)
+            save_export(self, path, lambda: CsvExporter().export(self._filtered_results(), path))
 
     def _on_export_json(self) -> None:
         from PySide6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getSaveFileName(self, tr("save_json"), "results.json", "JSON (*.json)")
         if path:
-            JsonExporter().export(self._filtered_results(), path)
+            save_export(self, path, lambda: JsonExporter().export(self._filtered_results(), path))
 
     def _on_export_xlsx(self) -> None:
         from PySide6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getSaveFileName(self, tr("save_xlsx"), "results.xlsx", "Excel (*.xlsx)")
         if path:
-            XlsxExporter().export(self._filtered_results(), path)
+            save_export(self, path, lambda: XlsxExporter().export(self._filtered_results(), path))

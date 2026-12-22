@@ -65,6 +65,8 @@ def show_toast(
     toast = Toast(text, level=level, duration_ms=duration_ms, parent=parent)
     # Position at top center
     toast.setFixedWidth(min(400, parent.width() - 40))
+    # Причина ошибки бывает в несколько строк: 44 px её обрезали
+    toast.setFixedHeight(max(44, toast.heightForWidth(toast.width())))
     toast.move((parent.width() - toast.width()) // 2, 12)
     toast.show_toast()
     return toast

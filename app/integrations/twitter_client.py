@@ -69,6 +69,7 @@ class TokenCheckResult:
     username: str | None = None
     # True — ошибка прокси/сети (а не ответ Twitter): повтор с другого IP.
     proxy_dead: bool = False
+    detail: str = ""          # причина для статуса ERROR
 
 
 class TwitterClient:
@@ -80,15 +81,17 @@ class TwitterClient:
     def check_token(self, auth_token: str) -> TokenCheckResult:
         """Check a single auth_token. Never raises — returns ERROR on all failures."""
         try:
-            # csrf и auth_token переустанавливаем на каждый запрос: сессия
-            # общая для разных токенов, а x.com может ротировать ct0 в ответе.
+            # Сессия общая для разных токенов. update() не заменяет cookie, уже
+            # ушедшую на сервер: без clear() все проверки шли с первым токеном.
+            self._session.cookies.clear()
             self._session.cookies.update({"ct0": self._csrf, "auth_token": auth_token})
             resp = self._session.get(_VERIFY_URL, timeout=REQUEST_TIMEOUT)
             if resp.status_code == 200:
                 return self._parse_ok(resp)
             return self._map_error(resp)
         except Exception as e:
-            return TokenCheckResult(status=TwitterTokenStatus.ERROR, proxy_dead=_is_proxy_dead(e))
+            return TokenCheckResult(
+                status=TwitterTokenStatus.ERROR, proxy_dead=_is_proxy_dead(e), detail=str(e)[:160])
 
     @staticmethod
     def _parse_ok(resp) -> TokenCheckResult:
@@ -111,7 +114,7 @@ class TwitterClient:
         try:
             code = resp.json()["errors"][0]["code"]
         except Exception:
-            return TokenCheckResult(status=TwitterTokenStatus.ERROR)
+            return TokenCheckResult(status=TwitterTokenStatus.ERROR, detail=f"X replied HTTP {resp.status_code}")
 
         mapping = {
             32:  TwitterTokenStatus.INVALID,
@@ -119,4 +122,5 @@ class TwitterClient:
             326: TwitterTokenStatus.LOCKED,
         }
         status = mapping.get(code, TwitterTokenStatus.ERROR)
-        return TokenCheckResult(status=status)
+        detail = f"X error {code}" if status == TwitterTokenStatus.ERROR else ""
+        return TokenCheckResult(status=status, detail=detail)

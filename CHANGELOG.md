@@ -6,6 +6,32 @@
 
 ## Русский
 
+### Версия 1.1.6 - 22.12.2026
+
+#### Collector
+- Бридж не отправляется, если баланс целевой сети не удалось прочитать. Раньше старые деньги в этой сети принимались за пришедшие, и перевод на биржу уходил раньше времени.
+- Сбой в одной сети не останавливает кошелёк: остальные сети и биржа обрабатываются дальше, список отправленных транзакций не теряется.
+- Если на биржу ничего не ушло, кошелёк показывается с ошибкой, а не как OK.
+- Пока отправленный на газ перевод в пути, второй из другой сети не отправляется.
+- Новые колонки: **Exchange $** (сколько ушло на биржу) и **Note** (почему деньги остались в сети).
+- Сид-фраза с опечаткой больше не попадает в текст ошибки, таблицу, экспорт и лог. Если вы видели фразу в файле экспорта, удалите этот файл.
+
+#### Проверки
+- **Twitter**: каждый токен проверяется сам по себе. Раньше через один прокси могли несколько раз проверить первый токен, поэтому старые результаты лучше перепроверить.
+- **SVM Balance**: в сеть уходят только адреса Solana. Ключи и сид-фразы, случайно попавшие в файл, пропускаются.
+- **SVM Balance**: учитываются токены Token-2022, а мусорные токены из пулов без денег больше не завышают сумму.
+- **Discord**: блокировка прокси больше не выдаётся за отключённый аккаунт, токен проверяется через другой прокси.
+- После «Стоп» всё проверенное остаётся в таблице. Строки идут в порядке вашего файла, в том числе в Proxy Checker.
+- В SVM, Twitter и Discord причина ошибки видна в колонке Note и попадает в экспорт.
+
+#### Программа
+- Если закрыть окно во время работы, программа переспросит. Collector сначала закончит начатый перевод, потом окно закроется само. Раньше кошелёк обрывался на середине.
+- В README указана комиссия Collector: 0,5% с каждой операции обмена или бриджа, это поддержка автора. Размер не менялся.
+- Во время работы можно открыть другую вкладку: результаты попадут туда, где вы нажали «Старт».
+- Если работа прервалась или вы нажали «Стоп», программа так и пишет и показывает причину. Раньше было «Выполнено успешно».
+- Файлы из «Блокнота» читаются с первой строки, ключи без `0x` принимаются. При загрузке видно, сколько строк пропущено.
+- Если файл экспорта открыт в Excel, программа просит его закрыть. Раньше он молча не сохранялся.
+
 ### Версия 1.1.5 - 22.12.2026
 
 - Таблица EVM Balance стала проще: адрес, статус, сумма, DeFi, главные токены и сети. Раньше часть колонок повторяла друг друга и обрезалась.
@@ -111,6 +137,32 @@ pip install -r requirements.txt
 ---
 
 ## English
+
+### Version 1.1.6 - 22.12.2026
+
+#### Collector
+- A bridge is not sent if the balance on the target chain could not be read. Before, old funds there were taken for the arrived ones and the exchange transfer left too early.
+- A failure on one chain no longer stops the wallet: the other chains and the exchange are still processed, and the list of sent transactions is kept.
+- If nothing reached the exchange, the wallet is shown as an error, not OK.
+- While a gas top-up is on its way, a second one from another chain is not sent.
+- New columns: **Exchange $** (how much went to the exchange) and **Note** (why funds stayed on a chain).
+- A seed phrase with a typo no longer ends up in the error text, table, export and log. If you have seen a phrase in an exported file, delete that file.
+
+#### Checkers
+- **Twitter**: every token is checked on its own. Before, the first token could be checked several times through the same proxy, so it is worth rechecking old results.
+- **SVM Balance**: only Solana addresses are sent to the network. Keys and seed phrases that got into the file by accident are skipped.
+- **SVM Balance**: Token-2022 tokens are counted, and junk tokens from empty pools no longer inflate the total.
+- **Discord**: a blocked proxy is no longer reported as a disabled account; the token is checked through another proxy.
+- After Stop everything already checked stays in the table. Rows follow the order of your file, Proxy Checker included.
+- In SVM, Twitter and Discord the reason for an error is shown in the Note column and exported.
+
+#### App
+- If you close the window during a run, the app asks first. The Collector finishes the current transfer, then the window closes by itself. Before, the wallet was cut off halfway.
+- The README now states the Collector fee: 0.5% on every swap or bridge operation, it supports the author. The amount has not changed.
+- You can open another tab during a run: the results go to the tab where you pressed Start.
+- If a run fails or you press Stop, the app says so and shows the reason. Before, it said "Completed successfully".
+- Files saved in Notepad are read from the first line, and keys without `0x` are accepted. On loading you see how many lines were skipped.
+- If the export file is open in Excel, the app asks you to close it. Before, it silently was not saved.
 
 ### Version 1.1.5 - 22.12.2026
 

@@ -371,14 +371,22 @@ def derive_address(wallet_raw: str, wallet_type: str) -> tuple[str, str]:
     """
     Возвращает (address, private_key_hex).
     wallet_type: "private_key" | "mnemonic"
-    Бросает ValueError для неизвестного типа.
+    Бросает ValueError для неизвестного типа и для неверного ключа или фразы.
     """
     if wallet_type == "private_key":
-        acct = Account.from_key(wallet_raw)
+        try:
+            acct = Account.from_key(wallet_raw)
+        except Exception:
+            raise ValueError("invalid private key") from None
         return acct.address, wallet_raw
     elif wallet_type == "mnemonic":
         Account.enable_unaudited_hdwallet_features()
-        acct = Account.from_mnemonic(wallet_raw, account_path=BIP44_PATH)
+        try:
+            acct = Account.from_mnemonic(wallet_raw, account_path=BIP44_PATH)
+        except Exception:
+            # Текст ошибки eth_account содержит саму фразу: она попадала в таблицу,
+            # экспорт и лог. from None — чтобы её не было и в traceback.
+            raise ValueError("invalid seed phrase: check for typos") from None
         return acct.address, acct.key.hex()
     else:
         raise ValueError(f"Неизвестный тип кошелька: {wallet_type}")

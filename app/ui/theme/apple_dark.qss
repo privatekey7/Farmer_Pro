@@ -341,17 +341,17 @@ QPlainTextEdit {
   color: rgba(245,245,247,0.90);
 }
 #toast[level="success"] {
-  background: rgba(48,209,88,0.18);
+  background: #1B3828;
   border-color: rgba(48,209,88,0.35);
   color: #30D158;
 }
 #toast[level="error"] {
-  background: rgba(255,69,58,0.18);
+  background: #401E21;
   border-color: rgba(255,69,58,0.35);
   color: #FF453A;
 }
 #toast[level="warning"] {
-  background: rgba(255,214,10,0.14);
+  background: #373119;
   border-color: rgba(255,214,10,0.30);
   color: #FFD60A;
 }

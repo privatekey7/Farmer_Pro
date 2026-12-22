@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 from app.ui.widgets.drop_zone import DropZone
 from app.core.models import ProxyConfig
 from app.storage.parsers import parse_lines
+from app.ui.module_views._files import save_export
 from app.ui.module_views._proxy_import import load_proxy_file
 from app.i18n import tr, i18n
 
@@ -63,7 +64,7 @@ class DiscordCheckerConfigWidget(QWidget):
         export_layout.addLayout(filter_row)
 
         self._export_btn = QPushButton()
-        self._export_btn.clicked.connect(self._on_export)
+        self._export_btn.clicked.connect(lambda: self._on_export())
         export_layout.addWidget(self._export_btn)
 
         layout.addWidget(self._export_group)
@@ -109,13 +110,14 @@ class DiscordCheckerConfigWidget(QWidget):
 
     # --- Export ---
 
-    def _on_export(self) -> None:
+    def _on_export(self, fmt: str | None = None) -> None:
+        """fmt=None — формат из списка; Ctrl+E передаёт свой."""
         if not self._export_results:
             return
         from app.storage.discord_exporter import DiscordExporter, DiscordExportConfig
 
         status_filter = self._status_combo.currentData()
-        fmt = self._fmt_combo.currentData()
+        fmt = fmt or self._fmt_combo.currentData()
         config = DiscordExportConfig(status_filter=status_filter)
 
         extensions = {
@@ -127,4 +129,4 @@ class DiscordCheckerConfigWidget(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, title, default_name, file_filter)
         if not path:
             return
-        DiscordExporter().export(self._export_results, config, path, fmt)
+        save_export(self, path, lambda: DiscordExporter().export(self._export_results, config, path, fmt))

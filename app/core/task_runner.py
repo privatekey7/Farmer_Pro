@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, Signal, QObject
 
+from app.core.logger import mask_sensitive
 from app.core.models import RunContext
 from app.core.base_module import BaseModule
 
@@ -15,7 +16,7 @@ if TYPE_CHECKING:
 class _Signals(QObject):
     on_result = Signal(object)   # Result
     on_log = Signal(str)
-    on_finished = Signal()
+    on_finished = Signal(str, bool)   # причина падения ("" — не упал), был ли Stop
 
 
 class TaskRunner(QThread):
@@ -35,6 +36,8 @@ class TaskRunner(QThread):
         self._ctx: RunContext | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._executor = ThreadPoolExecutor(max_workers=20)
+        self._error: str = ""
+        self._stopped: bool = False
 
     def submit(self, module: BaseModule, ctx: RunContext) -> None:
         """Запускает модуль. Вызывать из UI-потока."""
@@ -46,11 +49,14 @@ class TaskRunner(QThread):
 
         self._module = module
         self._ctx = ctx
+        self._error = ""
+        self._stopped = False
         self.start()
 
     def stop_module(self) -> None:
         """Останавливает текущий модуль. Вызывать из UI-потока."""
-        if self._loop and self._module:
+        if self._loop and not self._loop.is_closed() and self._module:
+            self._stopped = True
             asyncio.run_coroutine_threadsafe(self._do_stop(), self._loop)
 
     async def _do_stop(self) -> None:
@@ -65,7 +71,7 @@ class TaskRunner(QThread):
             self._loop.run_until_complete(self._run_module())
         finally:
             self._loop.close()
-            self.on_finished.emit()
+            self.on_finished.emit(self._error, self._stopped)
 
     async def _run_module(self) -> None:
         if self._module is None or self._ctx is None:
@@ -78,4 +84,5 @@ class TaskRunner(QThread):
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            self.on_log.emit(f"[ERROR] Critical: {e}")
+            self._error = mask_sensitive(str(e) or type(e).__name__)
+            self.on_log.emit(f"[ERROR] Critical: {self._error}")

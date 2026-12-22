@@ -18,6 +18,14 @@ A modular desktop tool for managing crypto accounts and wallets.
 | Twitter Checker | Check Twitter/X account status |
 | Discord Token Checker | Check Discord token status |
 
+### What's new in v1.1.6 (22.12.2026)
+
+- **Collector**: one failed chain no longer stops the wallet, a wallet that sent nothing to the exchange is not shown as OK,
+  new **Exchange $** and **Note** columns.
+- **Twitter**: every token is checked on its own; it is worth rechecking old results.
+- **SVM Balance**: keys from the file never leave your computer, Token-2022 is counted, junk tokens do not inflate the total.
+- **App**: results no longer land in another tab, Stop keeps what was checked, failures show the reason.
+
 ### What's new in v1.1.5 (22.12.2026)
 
 - **EVM Balance**: a cleaner results table without repeated and cut-off columns. Double-click copies the full address.
@@ -60,6 +68,10 @@ pip install -r requirements.txt
 python main.py
 ```
 
+### Supporting the author
+
+Collector charges **0.5%** on every swap or bridge operation. This is how you support the author and the development of the app. All other modules are free.
+
 ### Proxy file
 
 Use one entry per line. Blank lines and lines beginning with `#` are ignored.
@@ -96,6 +108,14 @@ For detailed documentation visit: https://privatekey7.gitbook.io/farmerpro-en/
 | Proxy Checker | Проверка работоспособности прокси |
 | Twitter Checker | Проверка статуса Twitter/X аккаунтов |
 | Discord Token Checker | Проверка статуса Discord токенов |
+
+### Что нового в v1.1.6 (22.12.2026)
+
+- **Collector**: сбой в одной сети не останавливает кошелёк, кошелёк без перевода на биржу не показывается как OK,
+  новые колонки **Exchange $** и **Note**.
+- **Twitter**: каждый токен проверяется сам по себе, старые результаты лучше перепроверить.
+- **SVM Balance**: ключи из файла не уходят в сеть, учитываются токены Token-2022, мусорные токены не завышают сумму.
+- **Программа**: результаты не попадают в чужую вкладку, после «Стоп» всё проверенное остаётся, при сбое видна причина.
 
 ### Что нового в v1.1.5 (22.12.2026)
 
@@ -138,6 +158,10 @@ cd Farmer_Pro
 pip install -r requirements.txt
 python main.py
 ```
+
+### Поддержка автора
+
+Collector берёт **0,5%** с каждой операции обмена или бриджа. Так вы поддерживаете автора и развитие программы. Остальные модули бесплатные.
 
 ### Файл прокси
 
