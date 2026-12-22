@@ -18,6 +18,10 @@ A modular desktop tool for managing crypto accounts and wallets.
 | Twitter Checker | Check Twitter/X account status |
 | Discord Token Checker | Check Discord token status |
 
+### What's new in v1.1.3 (22.12.2026)
+
+- **EVM Balance**: wallets in the table and in the export follow the order of your file. The check is as fast as before.
+
 ### What's new in v1.1.2 (20.12.2026)
 
 - **EVM Balance** works again: Rabby's rate limits (429) are retried, foreign balances from Rabby are filtered out,
@@ -83,6 +87,10 @@ For detailed documentation visit: https://privatekey7.gitbook.io/farmerpro-en/
 | Proxy Checker | Проверка работоспособности прокси |
 | Twitter Checker | Проверка статуса Twitter/X аккаунтов |
 | Discord Token Checker | Проверка статуса Discord токенов |
+
+### Что нового в v1.1.3 (22.12.2026)
+
+- **EVM Balance**: кошельки в таблице и в экспорте идут в том же порядке, что и в вашем файле. Скорость проверки прежняя.
 
 ### Что нового в v1.1.2 (20.12.2026)
 

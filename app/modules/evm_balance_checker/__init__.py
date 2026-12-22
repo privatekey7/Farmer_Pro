@@ -146,7 +146,7 @@ class EvmBalanceCheckerModule(BaseModule):
         executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="evm-wallet")
         stop = self._stop_event
 
-        async def _check(addr: str) -> Result:
+        async def _check(order: int, addr: str) -> Result:
             result = Result(item=addr, status=ResultStatus.ERROR, error="Stopped")
             for attempt in range(2):
                 if attempt:
@@ -159,11 +159,12 @@ class EvmBalanceCheckerModule(BaseModule):
                     if stop.is_set():
                         return result
                     result = await loop.run_in_executor(executor, _check_wallet_sync, addr, rotator, stop)
+                    result.order = order
                 if result.status == ResultStatus.OK or rotator.is_empty():
                     break
             return result
 
-        tasks = [asyncio.create_task(_check(addr)) for addr in wallets]
+        tasks = [asyncio.create_task(_check(i, addr)) for i, addr in enumerate(wallets)]
         try:
             for fut in asyncio.as_completed(tasks):
                 if stop.is_set():
@@ -183,6 +184,8 @@ class EvmBalanceCheckerModule(BaseModule):
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             executor.shutdown(wait=False, cancel_futures=True)
+            # Экспорт — в порядке файла кошельков, а не в порядке готовности.
+            self._results.sort(key=lambda r: r.order or 0)
             self._signals.run_complete.emit(list(self._results), dict(self._details))
 
     async def stop(self) -> None:

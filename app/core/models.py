@@ -59,3 +59,4 @@ class Result:
     status: ResultStatus
     data: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    order: int | None = None          # позиция во входном файле; None = по мере поступления
