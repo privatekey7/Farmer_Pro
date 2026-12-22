@@ -18,6 +18,11 @@ A modular desktop tool for managing crypto accounts and wallets.
 | Twitter Checker | Check Twitter/X account status |
 | Discord Token Checker | Check Discord token status |
 
+### What's new in v1.1.4 (22.12.2026)
+
+- **Collector**: no double transfer after a "nonce too low" reply, funds on all selected target chains reach the exchange,
+  a wallet stopped halfway is no longer shown as OK.
+
 ### What's new in v1.1.3 (22.12.2026)
 
 - **EVM Balance**: wallets in the table and in the export follow the order of your file. The check is as fast as before.
@@ -87,6 +92,11 @@ For detailed documentation visit: https://privatekey7.gitbook.io/farmerpro-en/
 | Proxy Checker | Проверка работоспособности прокси |
 | Twitter Checker | Проверка статуса Twitter/X аккаунтов |
 | Discord Token Checker | Проверка статуса Discord токенов |
+
+### Что нового в v1.1.4 (22.12.2026)
+
+- **Collector**: перевод не уходит второй раз после ответа «nonce too low», на биржу попадают деньги из всех выбранных целевых сетей,
+  остановленный на полпути кошелёк больше не показывается как OK.
 
 ### Что нового в v1.1.3 (22.12.2026)
 

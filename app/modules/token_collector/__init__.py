@@ -102,6 +102,26 @@ def _build_processed_bridge_keys(chains_processed: str, target_chains: list[str]
     return result
 
 
+def _bridge_excluded_chains(
+    chains_processed: str, target_chains: list[str], wallet_target_id: int, send_to_exchange: bool,
+) -> list[str]:
+    """Сети, из которых бридж не нужен.
+
+    На биржу деньги уходят только из целевой сети этого кошелька, поэтому из
+    остальных целевых их тоже надо забрать. Без биржи они уже на месте.
+    """
+    if not send_to_exchange:
+        return target_chains
+    keys = [key.strip() for key in chains_processed.split(", ")]
+    return [key for key in keys if DEBANK_TO_CHAIN_ID.get(key) == wallet_target_id]
+
+
+def _stopped_status(status: ResultStatus, error: str | None) -> tuple[ResultStatus, str]:
+    """Stop до перевода на биржу — не «OK»: кошелёк надо запустить ещё раз."""
+    reason = "stopped before exchange transfer — rerun"
+    return ResultStatus.ERROR, f"{error}; {reason}" if error else reason
+
+
 class _CollectorSignals(QObject):
     # Создаётся в __init__ (main thread) — обеспечивает Qt thread affinity
     run_complete = Signal(list, dict)
@@ -534,9 +554,16 @@ class CollectorModule(BaseModule):
                     ), 2)
                     result_data["_detail_ops"] = wallet_ops   # полный список — только для экспорта
 
+                def _stopped_before_exchange() -> bool:
+                    return (settings.send_to_exchange and self._stop_event.is_set()
+                            and not exchange_tx and not exchange_failed)
+
+                chains_processed = swap_result.get("chains_processed", "")
                 processed_keys = _build_processed_bridge_keys(
-                    chains_processed=swap_result.get("chains_processed", ""),
-                    target_chains=settings.target_chains,
+                    chains_processed=chains_processed,
+                    target_chains=_bridge_excluded_chains(
+                        chains_processed, settings.target_chains, wallet_tgt_id, settings.send_to_exchange,
+                    ),
                 )
                 if not processed_keys:
                     exchange_failed = False
@@ -546,6 +573,8 @@ class CollectorModule(BaseModule):
                     status, error = _wallet_status(
                         [], wallet_ops, int(result_data.get("tokens_swapped") or 0), exchange_tx, exchange_failed,
                     )
+                    if _stopped_before_exchange():
+                        status, error = _stopped_status(status, error)
                     _fill_ops_fields()
                     return Result(
                         item=address,
@@ -642,6 +671,8 @@ class CollectorModule(BaseModule):
                 result_status, result_error = _wallet_status(
                     bridge_ops, wallet_ops, int(result_data.get("tokens_swapped") or 0), exchange_tx, exchange_failed,
                 )
+                if _stopped_before_exchange():
+                    result_status, result_error = _stopped_status(result_status, result_error)
 
                 logger.log(
                     SUCCESS if result_status == ResultStatus.OK else logging.INFO,

@@ -1,7 +1,10 @@
 import asyncio
 import threading
 import unittest
-from unittest.mock import Mock, call, patch
+# mock.call не импортируем по имени: pytest разворачивает его при сборе тестов, а py_ecc
+# (через web3) поднимает лимит рекурсии, и сбор зависает.
+from unittest import mock
+from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
 
@@ -39,7 +42,7 @@ class PolymarketTest(unittest.TestCase):
         ])
         base = "https://data-api.polymarket.com/v2"
         self.assertEqual(get.call_args_list, [
-            call(base + path, PROXY.to_url(), params={"user": wallet, **params}, timeout=polymarket.APPCHAIN_TIMEOUT)
+            mock.call(base + path, PROXY.to_url(), params={"user": wallet, **params}, timeout=polymarket.APPCHAIN_TIMEOUT)
             for path, params in [("/value", {}), ("/positions", {}), ("/positions", {"cursor": "second"})]
         ])
 
@@ -266,8 +269,8 @@ class EvmProgressTest(unittest.IsolatedAsyncioTestCase):
                 first = await asyncio.wait_for(results.__anext__(), timeout=3)
                 self.assertNotEqual(first.item, wallets[0])
                 self.assertEqual(logger.info.call_args_list[:2], [
-                    call("Checking 245 EVM wallets with 6 distinct proxies (2 wallets at a time)…"),
-                    call("EVM wallets checked: 1/245"),
+                    mock.call("Checking 245 EVM wallets with 6 distinct proxies (2 wallets at a time)…"),
+                    mock.call("EVM wallets checked: 1/245"),
                 ])
                 release.set()
                 rest = [result async for result in results]
