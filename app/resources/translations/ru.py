@@ -64,6 +64,7 @@ TRANSLATIONS: dict[str, str] = {
     "tokens_label_checker": "Токены:  ",
 
     # Results table
+    "cell_copied": "Скопировано",
     "search_placeholder": "Поиск...",
     "total_fmt": "Итого: ${total:,.2f}",
     "export_csv_btn": "Экспорт CSV",

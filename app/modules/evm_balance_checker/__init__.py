@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,33 @@ MAX_CONCURRENCY = 40
 def default_concurrency(proxy_count: int) -> int:
     return max(1, min(MAX_CONCURRENCY, int(proxy_count * WALLETS_PER_PROXY)))
 
+
+def _view_address(row: dict) -> str:
+    address = row["item"]
+    return f"{address[:8]}…{address[-6:]}" if len(address) > 16 else address
+
+
+def _view_defi(row: dict) -> str:
+    """Прочерк вместо $0.00: ненулевой DeFi сразу заметен."""
+    value = row["protocols_usd"]
+    return f"${value:.2f}" if value else "–"
+
+
+def _view_top_tokens(row: dict) -> str:
+    """«USDT($72.10), ETH($3.85)» → «USDT $72.10 · ETH $3.85», без нулевых."""
+    tokens = re.findall(r"(.+?)\(\$([\d.]+)\)(?:, |$)", row["top_tokens"])
+    return "  ·  ".join(f"{symbol} ${value}" for symbol, value in tokens if float(value)) or "–"
+
+
+def _view_chains(row: dict) -> str:
+    """Сначала сеть, где больше всего денег, затем ещё две и «+N»."""
+    chains = row["active_chains"].split(", ")
+    top = row.get("top_chain_usd", "").partition(":")[0]
+    chains.sort(key=lambda chain: chain != top)
+    rest = len(chains) - 3
+    return ", ".join(chains[:3]) + (f"  +{rest}" if rest > 0 else "")
+
+
 _STATUS = {
     "OK": ResultStatus.OK,
     "UNVERIFIED": ResultStatus.UNVERIFIED,
@@ -41,7 +69,8 @@ def _to_result(res: dict) -> Result:
     address = res["address"]
     status = _STATUS.get(res.get("status", ""))
     if status is None:
-        return Result(item=address, status=ResultStatus.ERROR, error=res.get("error") or "Unknown error")
+        error = res.get("error") or "Unknown error"
+        return Result(item=address, status=ResultStatus.ERROR, data={"detail": error}, error=error)
 
     tokens_data = res["tokens_data"]
     protocols_data = res["protocols_data"]
@@ -95,16 +124,19 @@ class EvmBalanceCheckerModule(BaseModule):
 
     def column_schema(self) -> list[ColumnDef]:
         return [
-            ColumnDef(key="item",           label="Address",      width=200),
-            ColumnDef(key="status",         label="Status"),
-            ColumnDef(key="total_usd",      label="Total $",      fmt="${:.2f}", sort_type="numeric"),
-            ColumnDef(key="tokens_usd",     label="Tokens $",     fmt="${:.2f}", sort_type="numeric"),
-            ColumnDef(key="protocols_usd",  label="DeFi $",       fmt="${:.2f}", sort_type="numeric"),
-            ColumnDef(key="native_usd",     label="Native $",     fmt="${:.2f}", sort_type="numeric"),
-            ColumnDef(key="top_tokens",     label="Top Tokens"),
-            ColumnDef(key="active_chains",  label="Chains"),
-            ColumnDef(key="top_chain_usd",  label="Top Chain"),
-            ColumnDef(key="detail",         label="Note",         width=260),
+            ColumnDef(key="item",           label="Address",      width=145, view=_view_address),
+            ColumnDef(key="status",         label="Status",       width=95),
+            ColumnDef(key="total_usd",      label="Total",        width=90, fmt="${:.2f}", sort_type="numeric",
+                      align="right"),
+            ColumnDef(key="protocols_usd",  label="DeFi",         width=80, fmt="${:.2f}", sort_type="numeric",
+                      align="right", view=_view_defi),
+            ColumnDef(key="top_tokens",     label="Top Tokens",   align="left", view=_view_top_tokens),
+            ColumnDef(key="active_chains",  label="Chains",       width=175, align="left", view=_view_chains),
+            ColumnDef(key="detail",         label="Note",         width=240, align="left", optional=True),
+            # Только в экспорте: в таблице повторяли Total, токены и сети.
+            ColumnDef(key="tokens_usd",     label="Tokens $",     visible=False),
+            ColumnDef(key="native_usd",     label="Native $",     visible=False),
+            ColumnDef(key="top_chain_usd",  label="Top Chain",    visible=False),
         ]
 
     def __init__(self) -> None:

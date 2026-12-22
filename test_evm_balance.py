@@ -286,5 +286,5 @@ class EvmProgressTest(unittest.IsolatedAsyncioTestCase):
         table.set_schema(module.column_schema())
         for result in [first, *rest]:
             table.add_row(result)
-        self.assertEqual([table._table.item(row, 0).text() for row in range(245)], wallets)
+        self.assertEqual([table._full_text(row, 0) for row in range(245)], wallets)
         self.assertEqual([result.item for result in table.snapshot()], wallets)
