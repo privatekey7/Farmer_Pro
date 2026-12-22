@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 
@@ -47,6 +47,11 @@ class ColumnDef:
     width: int = 0                    # hint width in px (0 = stretch)
     sort_type: str = "text"           # "text" | "numeric"
     visible: bool = True              # False = only in export, hidden from table
+    align: str = "center"             # "left" | "center" | "right"
+    optional: bool = False            # True = скрыта, пока ни в одной строке нет значения
+    # Короткий вид ячейки из всей строки; полное значение остаётся в подсказке,
+    # поиске, копировании и экспорте.
+    view: Callable[[dict[str, Any]], str] | None = None
 
     def __post_init__(self) -> None:
         if not self.label:

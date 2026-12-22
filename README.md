@@ -18,6 +18,10 @@ A modular desktop tool for managing crypto accounts and wallets.
 | Twitter Checker | Check Twitter/X account status |
 | Discord Token Checker | Check Discord token status |
 
+### What's new in v1.1.5 (22.12.2026)
+
+- **EVM Balance**: a cleaner results table without repeated and cut-off columns. Double-click copies the full address.
+
 ### What's new in v1.1.4 (22.12.2026)
 
 - **Collector**: no double transfer after a "nonce too low" reply, funds on all selected target chains reach the exchange,
@@ -92,6 +96,10 @@ For detailed documentation visit: https://privatekey7.gitbook.io/farmerpro-en/
 | Proxy Checker | Проверка работоспособности прокси |
 | Twitter Checker | Проверка статуса Twitter/X аккаунтов |
 | Discord Token Checker | Проверка статуса Discord токенов |
+
+### Что нового в v1.1.5 (22.12.2026)
+
+- **EVM Balance**: таблица без повторов и обрезанных колонок. Двойной клик копирует полный адрес.
 
 ### Что нового в v1.1.4 (22.12.2026)
 

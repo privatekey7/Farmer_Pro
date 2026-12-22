@@ -5,9 +5,10 @@ from bisect import bisect_right
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QLineEdit, QPushButton, QHeaderView, QLabel, QComboBox, QStackedWidget,
+    QApplication, QToolTip,
 )
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QCursor
 
 from app.core.models import Result, ResultStatus, ColumnDef
 from app.storage.exporters import get_columns, CsvExporter, JsonExporter, XlsxExporter
@@ -28,6 +29,15 @@ _STATUS_BG = {
     "skip":  QColor(240, 192, 64, 25),
     "unverified": QColor(255, 159, 10, 25),
 }
+
+_ALIGN = {
+    "left": Qt.AlignLeft | Qt.AlignVCenter,
+    "center": Qt.AlignCenter,
+    "right": Qt.AlignRight | Qt.AlignVCenter,
+}
+
+# Полное значение ячейки, если на экране показан короткий вид
+_FULL_TEXT = Qt.UserRole
 
 _ALT_ROW_COLOR = QColor(255, 255, 255, 6)
 
@@ -54,6 +64,10 @@ class ResultsTable(QWidget):
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setShowGrid(False)
+        self._table.setWordWrap(False)
+        # Двойной клик копирует полное значение (раньше открывал правку ячейки)
+        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.cellDoubleClicked.connect(self._copy_cell)
 
         # Empty state
         self._empty = EmptyState(
@@ -146,6 +160,23 @@ class ResultsTable(QWidget):
                 self._table.setColumnWidth(idx, col.width)
             else:
                 header.setSectionResizeMode(idx, QHeaderView.Stretch)
+            self._table.horizontalHeaderItem(idx).setTextAlignment(_ALIGN[col.align])
+        self._hide_optional_columns()
+
+    def _hide_optional_columns(self) -> None:
+        for idx, key in enumerate(self._columns):
+            col = self._schema.get(key)
+            self._table.setColumnHidden(idx, col is not None and col.optional)
+
+    def _copy_cell(self, row: int, column: int) -> None:
+        text = self._full_text(row, column)
+        if text:
+            QApplication.clipboard().setText(text)
+            QToolTip.showText(QCursor.pos(), tr("cell_copied"), self._table)
+
+    def _full_text(self, row: int, column: int) -> str:
+        item = self._table.item(row, column)
+        return (item.data(_FULL_TEXT) or item.text()) if item else ""
 
     def _format_cell(self, key: str, value) -> str:
         """Форматирует значение по fmt из схемы; при ошибке — как есть."""
@@ -181,14 +212,22 @@ class ResultsTable(QWidget):
         row_data.update(result.data)
 
         for col_idx, col in enumerate(self._columns):
-            cell_text = self._format_cell(col, row_data.get(col, ""))
+            full_text = self._format_cell(col, row_data.get(col, ""))
+            column = self._schema.get(col)
+            cell_text = column.view(row_data) if column and column.view and full_text else full_text
             item = QTableWidgetItem(cell_text)
-            item.setTextAlignment(Qt.AlignCenter)
-            if col == "detail" and cell_text:
-                item.setToolTip(cell_text)
+            item.setTextAlignment(_ALIGN[column.align if column else "center"])
+            if cell_text != full_text:
+                item.setData(_FULL_TEXT, full_text)
+            if full_text and (col == "detail" or cell_text != full_text):
+                item.setToolTip(full_text)
+            if full_text and column and column.optional:
+                self._table.setColumnHidden(col_idx, False)
 
             # Color status column
             if col == "status":
+                if result.error:
+                    item.setToolTip(result.error)
                 status_val = result.status.value
                 fg = _STATUS_COLORS.get(status_val)
                 bg = _STATUS_BG.get(status_val)
@@ -247,6 +286,7 @@ class ResultsTable(QWidget):
             # Legacy-режим: колонки выводятся заново из result.data
             self._table.setColumnCount(0)
             self._columns = ["item", "status"]
+        self._hide_optional_columns()
         self._quality_filter.setCurrentIndex(0)
         self._quality_filter.setVisible(False)
         self._export_csv.setVisible(False)
@@ -260,7 +300,8 @@ class ResultsTable(QWidget):
         text = text.lower()
         for row in range(self._table.rowCount()):
             match = any(
-                text in (self._table.item(row, col).text().lower() if self._table.item(row, col) else "")
+                text in self._full_text(row, col).lower()
+                or (self._table.item(row, col) is not None and text in self._table.item(row, col).text().lower())
                 for col in range(self._table.columnCount())
             )
             self._table.setRowHidden(row, not match)

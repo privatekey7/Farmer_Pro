@@ -6,6 +6,12 @@
 
 ## Русский
 
+### Версия 1.1.5 - 22.12.2026
+
+- Таблица EVM Balance стала проще: адрес, статус, сумма, DeFi, главные токены и сети. Раньше часть колонок повторяла друг друга и обрезалась.
+- Колонка Note появляется, только если есть что объяснить. Причина ошибки видна и при наведении на статус.
+- Двойной клик по ячейке копирует полное значение, например весь адрес. Поиск и экспорт по-прежнему работают с полными данными.
+
 ### Версия 1.1.4 - 22.12.2026
 
 #### Collector: исправления
@@ -105,6 +111,12 @@ pip install -r requirements.txt
 ---
 
 ## English
+
+### Version 1.1.5 - 22.12.2026
+
+- The EVM Balance table is simpler: address, status, total, DeFi, top tokens and chains. Some columns used to repeat each other and were cut off.
+- The Note column appears only when there is something to explain. The reason for an error is also shown when you hover over the status.
+- Double-click a cell to copy its full value, for example the whole address. Search and export still use the full data.
 
 ### Version 1.1.4 - 22.12.2026
 
