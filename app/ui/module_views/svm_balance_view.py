@@ -7,7 +7,8 @@ from PySide6.QtWidgets import (
 
 from app.ui.widgets.drop_zone import DropZone
 from app.core.models import ProxyConfig, Result
-from app.storage.parsers import parse_lines
+from app.storage.parsers import parse_solana_addresses
+from app.ui.module_views._files import loaded_status, save_export
 from app.ui.module_views._proxy_import import load_proxy_file
 from app.i18n import tr, i18n
 
@@ -93,8 +94,8 @@ class SvmBalanceConfigWidget(QWidget):
 
     def _on_wallet_file(self, path: str) -> None:
         try:
-            self._wallets = parse_lines(path)
-            self._wallet_drop.set_status(tr("n_addresses_loaded").format(n=len(self._wallets)))
+            self._wallets, skipped = parse_solana_addresses(path)
+            self._wallet_drop.set_status(loaded_status("n_addresses_loaded", len(self._wallets), skipped))
         except Exception as e:
             self._wallets = []
             self._wallet_drop.set_status(tr("error_fmt").format(e=e))
@@ -158,4 +159,5 @@ class SvmBalanceConfigWidget(QWidget):
         if not path:
             return
         from app.storage.svm_exporter import SvmExporter
-        SvmExporter().export(self._export_results, self._export_details, config, path, fmt)
+        save_export(self, path, lambda: SvmExporter().export(
+            self._export_results, self._export_details, config, path, fmt))

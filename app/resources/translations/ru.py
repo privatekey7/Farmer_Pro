@@ -16,6 +16,8 @@ TRANSLATIONS: dict[str, str] = {
     "proxy_import_with_rejections": "Прокси загружено: {n}; пропущено: {rejected}. Подробности в консоли.",
     "proxy_file_encoding_error": "Не удалось прочитать файл прокси в кодировке UTF-8.",
     "n_tokens_loaded": "✓ {n} токенов загружено",
+    "lines_skipped_suffix": "; пропущено строк: {n}",
+    "no_suitable_lines": "⚠ Подходящих строк нет. Пропущено: {n}",
     "error_fmt": "Ошибка: {e}",
 
     # Files header (collector)
@@ -33,7 +35,7 @@ TRANSLATIONS: dict[str, str] = {
     "save_json": "Сохранить JSON",
     "save_xlsx": "Сохранить XLSX",
     "save_error_title": "Ошибка сохранения",
-    "save_error_msg": "Не удалось сохранить файл:\n{path}\n\nЗакройте файл если он открыт в Excel.",
+    "save_error_msg": "Не удалось сохранить файл:\n{path}\n\nЗакройте его в Excel и повторите.",
 
     # Filter group (collector)
     "filters_group": "Фильтры",
@@ -121,6 +123,16 @@ TRANSLATIONS: dict[str, str] = {
 
     "toast_finished_ok": "✓ Выполнено успешно",
     "toast_finished_errors": "⚠ Выполнено с ошибками",
+    "toast_stopped": "■ Остановлено: проверено {done} из {total}",
+    "toast_failed": "✗ Прервано: {reason}",
+
+    # Closing during a run
+    "close_title": "Работа ещё идёт",
+    "close_text": "Проверка ещё не закончена.\n\nЕсли закрыть окно, результаты пропадут. Чтобы их сохранить, нажмите «Продолжить работу», потом «Стоп» и экспорт.",
+    "close_text_funds": "Программа сейчас переводит деньги.\n\nЕсли закрыть окно, она закончит начатый перевод и закроется сама. Это может занять несколько минут. Кошельки, до которых дело не дошло, запустите потом ещё раз.\n\nСписок переводов пропадёт. Чтобы его сохранить, нажмите «Продолжить работу», потом «Стоп» и экспорт.",
+    "close_stop_btn": "Остановить и закрыть",
+    "close_stay_btn": "Продолжить работу",
+    "toast_closing": "Останавливаю работу. Окно закроется само, не выключайте компьютер.",
 
     # Validation
     "validation_no_wallets": "Сначала загрузите файл кошельков",

@@ -6,6 +6,9 @@ import curl_cffi.requests as cffi_requests
 
 REQUEST_TIMEOUT: float = 10.0
 _ME_URL = "https://discord.com/api/v9/users/@me"
+# Так Cloudflare блокирует IP или клиента: ответ похож на ошибку Discord, но об
+# аккаунте ничего не говорит (discord-api-docs, issue 6473).
+_CLOUDFLARE_BLOCK_CODE = 40333
 
 
 class DiscordTokenStatus(str, Enum):
@@ -22,6 +25,7 @@ class DiscordTokenCheckResult:
     user_id: str | None = None
     email: str | None = None
     has_phone: bool = False
+    detail: str = ""          # причина для статуса ERROR
 
 
 class DiscordClient:
@@ -51,8 +55,8 @@ class DiscordClient:
             if resp.status_code == 200:
                 return self._parse_ok(resp)
             return self._map_error(resp)
-        except Exception:
-            return DiscordTokenCheckResult(status=DiscordTokenStatus.ERROR)
+        except Exception as e:
+            return DiscordTokenCheckResult(status=DiscordTokenStatus.ERROR, detail=str(e)[:160])
 
     @staticmethod
     def _parse_ok(resp) -> DiscordTokenCheckResult:
@@ -73,5 +77,14 @@ class DiscordClient:
         if resp.status_code == 401:
             return DiscordTokenCheckResult(status=DiscordTokenStatus.INVALID)
         if resp.status_code == 403:
-            return DiscordTokenCheckResult(status=DiscordTokenStatus.DISABLED)
-        return DiscordTokenCheckResult(status=DiscordTokenStatus.ERROR)
+            # Без кода ошибки Discord 403 — это блокировка IP прокси, а не аккаунта.
+            try:
+                code = int(resp.json().get("code") or 0)
+            except Exception:
+                code = 0
+            if code and code != _CLOUDFLARE_BLOCK_CODE:
+                return DiscordTokenCheckResult(status=DiscordTokenStatus.DISABLED)
+            return DiscordTokenCheckResult(
+                status=DiscordTokenStatus.ERROR, detail="proxy IP is blocked by Discord (HTTP 403)")
+        return DiscordTokenCheckResult(
+            status=DiscordTokenStatus.ERROR, detail=f"Discord replied HTTP {resp.status_code}")

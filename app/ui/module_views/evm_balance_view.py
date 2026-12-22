@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 from app.ui.widgets.drop_zone import DropZone
 from app.core.models import ProxyConfig
 from app.storage.parsers import parse_wallets
+from app.ui.module_views._files import loaded_status, save_export
 from app.ui.module_views._proxy_import import load_proxy_file
 from app.i18n import tr, i18n
 
@@ -95,7 +96,8 @@ class EvmBalanceConfigWidget(QWidget):
         try:
             parsed = parse_wallets(path)
             self._wallets = [w["raw"] for w in parsed if w["type"] == "address"]
-            self._wallet_drop.set_status(tr("n_addresses_loaded").format(n=len(self._wallets)))
+            self._wallet_drop.set_status(
+                loaded_status("n_addresses_loaded", len(self._wallets), len(parsed) - len(self._wallets)))
         except Exception as e:
             self._wallets = []
             self._wallet_drop.set_status(tr("error_fmt").format(e=e))
@@ -154,4 +156,5 @@ class EvmBalanceConfigWidget(QWidget):
         if not path:
             return
         from app.storage.evm_exporter import EvmExporter
-        EvmExporter().export(self._export_results, self._export_details, config, path, fmt)
+        save_export(self, path, lambda: EvmExporter().export(
+            self._export_results, self._export_details, config, path, fmt))

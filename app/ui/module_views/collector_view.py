@@ -13,6 +13,7 @@ from app.ui.widgets.drop_zone import DropZone
 
 from app.core.models import ProxyConfig
 from app.storage.parsers import parse_wallets, parse_lines
+from app.ui.module_views._files import loaded_status, save_export
 from app.ui.module_views._proxy_import import load_proxy_file
 from app.i18n import tr, i18n
 
@@ -284,7 +285,8 @@ class CollectorConfigWidget(QWidget):
         try:
             parsed = parse_wallets(path)
             self._wallets = [w for w in parsed if w["type"] in ("private_key", "mnemonic")]
-            self._wallet_drop.set_status(tr("n_wallets_loaded").format(n=len(self._wallets)))
+            self._wallet_drop.set_status(
+                loaded_status("n_wallets_loaded", len(self._wallets), len(parsed) - len(self._wallets)))
             self._check_wallet_subaccount_match()
         except Exception as e:
             self._wallets = []
@@ -378,8 +380,10 @@ class CollectorConfigWidget(QWidget):
         }
         title, default_name, file_filter = extensions[fmt]
         path, _ = QFileDialog.getSaveFileName(self, title, default_name, file_filter)
-        if not path:
-            return
+        if path:
+            save_export(self, path, lambda: self._write_export(path, fmt))
+
+    def _write_export(self, path: str, fmt: str) -> None:
         import json, csv
 
         # Сводка по кошелькам + лист Operations: ВСЕ отправленные транзакции
@@ -406,6 +410,7 @@ class CollectorConfigWidget(QWidget):
         total_usd = sum(r.data.get("total_collected_usd", 0) or 0 for r in self._export_results)
         total_swapped = sum(r.data.get("swapped_usd", 0) or 0 for r in self._export_results)
         total_refuel = sum(r.data.get("refuel_usd", 0) or 0 for r in self._export_results)
+        total_exchange = sum(r.data.get("exchange_usd", 0) or 0 for r in self._export_results)
         # Колонки — объединение по всем строкам: у кошельков с ошибкой/без бриджа
         # полей меньше, и DictWriter по первой строке падал на следующих.
         summary_fields: list[str] = []
@@ -420,6 +425,7 @@ class CollectorConfigWidget(QWidget):
                     "total_collected_usd": round(total_usd, 2),
                     "total_swapped_usd": round(total_swapped, 2),
                     "total_refuel_usd": round(total_refuel, 2),
+                    "total_exchange_usd": round(total_exchange, 2),
                     "summary": summary_rows,
                     "operations": op_rows,
                 }, f, ensure_ascii=False, indent=2)
@@ -431,7 +437,8 @@ class CollectorConfigWidget(QWidget):
                     writer.writeheader()
                     writer.writerows(summary_rows)
                     writer.writerow({})
-                    totals = {"swapped_usd": total_swapped, "refuel_usd": total_refuel}
+                    totals = {"swapped_usd": total_swapped, "refuel_usd": total_refuel,
+                              "exchange_usd": total_exchange}
                     writer.writerow({"item": "TOTAL", "total_collected_usd": round(total_usd, 2),
                                      **{k: round(v, 2) for k, v in totals.items() if k in summary_fields}})
                     if op_rows:
@@ -472,6 +479,8 @@ class CollectorConfigWidget(QWidget):
                     total_row[header.index("swapped_usd")] = round(total_swapped, 2)
                 if "refuel_usd" in header:
                     total_row[header.index("refuel_usd")] = round(total_refuel, 2)
+                if "exchange_usd" in header:
+                    total_row[header.index("exchange_usd")] = round(total_exchange, 2)
                 ws1.append(total_row)
                 for cell in ws1[ws1.max_row]:
                     cell.font = Font(bold=True)
@@ -486,11 +495,4 @@ class CollectorConfigWidget(QWidget):
                 for row in op_rows:
                     ws2.append(list(row.values()))
 
-            try:
-                wb.save(path)
-            except PermissionError:
-                from PySide6.QtWidgets import QMessageBox
-                QMessageBox.warning(
-                    self, tr("save_error_title"),
-                    tr("save_error_msg").format(path=path),
-                )
+            wb.save(path)

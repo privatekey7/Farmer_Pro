@@ -16,6 +16,10 @@ class BaseModule(ABC):
     # ошибками»). False — это обычный итог проверки (мёртвый прокси и т.п.).
     item_errors_are_failures: bool = True
 
+    # True — модуль отправляет деньги: закрытие окна дожидается конца перевода,
+    # и пользователя об этом предупреждают отдельно.
+    moves_funds: bool = False
+
     @abstractmethod
     def get_config_widget(self) -> "QWidget | None":
         """

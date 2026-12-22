@@ -14,7 +14,7 @@ class DiscordExportConfig:
 
 
 class DiscordExporter:
-    _COLUMNS = ["token", "username", "email", "has_phone", "account_status"]
+    _COLUMNS = ["token", "username", "email", "has_phone", "account_status", "detail"]
 
     def build(
         self,
@@ -32,6 +32,7 @@ class DiscordExporter:
                 "email":          r.data.get("email") or "",
                 "has_phone":      "yes" if r.data.get("has_phone") else "no",
                 "account_status": account_status,
+                "detail":         r.data.get("detail", ""),
             })
         return rows
 

@@ -16,6 +16,8 @@ TRANSLATIONS: dict[str, str] = {
     "proxy_import_with_rejections": "{n} proxies loaded; {rejected} skipped. See the console for details.",
     "proxy_file_encoding_error": "Proxy file could not be read as UTF-8.",
     "n_tokens_loaded": "✓ {n} tokens loaded",
+    "lines_skipped_suffix": "; lines skipped: {n}",
+    "no_suitable_lines": "⚠ No suitable lines. Skipped: {n}",
     "error_fmt": "Error: {e}",
 
     # Files header (collector)
@@ -33,7 +35,7 @@ TRANSLATIONS: dict[str, str] = {
     "save_json": "Save JSON",
     "save_xlsx": "Save XLSX",
     "save_error_title": "Save Error",
-    "save_error_msg": "Could not save file:\n{path}\n\nClose the file if it is open in Excel.",
+    "save_error_msg": "Could not save the file:\n{path}\n\nClose it in Excel and try again.",
 
     # Filter group (collector)
     "filters_group": "Filters",
@@ -121,6 +123,16 @@ TRANSLATIONS: dict[str, str] = {
 
     "toast_finished_ok": "✓ Completed successfully",
     "toast_finished_errors": "⚠ Completed with errors",
+    "toast_stopped": "■ Stopped: {done} of {total} checked",
+    "toast_failed": "✗ Interrupted: {reason}",
+
+    # Closing during a run
+    "close_title": "Still running",
+    "close_text": "The check is not finished yet.\n\nIf you close the window, the results will be lost. To keep them, press \"Keep running\", then Stop and export.",
+    "close_text_funds": "The app is moving funds right now.\n\nIf you close the window, it will finish the current transfer and then close by itself. This may take a few minutes. Run the unfinished wallets again later.\n\nThe list of transfers will be lost. To keep it, press \"Keep running\", then Stop and export.",
+    "close_stop_btn": "Stop and close",
+    "close_stay_btn": "Keep running",
+    "toast_closing": "Stopping. The window will close by itself, please do not turn off the computer.",
 
     # Validation
     "validation_no_wallets": "Load wallets file first",

@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, Signal
 
 from app.core.base_module import BaseModule
 from app.core.models import RunContext, Result, ResultStatus, ColumnDef
+from app.core.task_results import STOPPED_ERROR, completed_results
 from app.integrations.proxy_utils import ProxyRotator
 from app.integrations.solana_rpc import SolanaClient
 
@@ -18,6 +19,10 @@ RETRY_ATTEMPTS = 3
 # на это время исключается из ротации — следующие кошельки его не ждут.
 DEAD_PROXY_COOLDOWN_SEC = 300
 MIN_VALUE_DISPLAY = 0.01
+
+
+def _error_result(address: str, error: str) -> Result:
+    return Result(item=address, status=ResultStatus.ERROR, data={"detail": error}, error=error)
 
 
 def _check_wallet_sync(
@@ -31,11 +36,11 @@ def _check_wallet_sync(
 
     for _ in range(RETRY_ATTEMPTS):
         if stop_event.is_set():
-            return Result(item=address, status=ResultStatus.ERROR, error="Stopped")
+            return _error_result(address, STOPPED_ERROR)
 
         proxy = rotator.next()
         if proxy is None:
-            return Result(item=address, status=ResultStatus.ERROR, error="Нет доступных прокси")
+            return _error_result(address, "Нет доступных прокси")
 
         try:
             data = SolanaClient(rpc_url, proxy.to_url()).get_wallet_data(address)
@@ -51,7 +56,9 @@ def _check_wallet_sync(
                 status=ResultStatus.OK,
                 data={
                     "sol_balance": round(data.sol_balance, 6),
+                    "sol_usd":     data.sol_usd,
                     "total_usd":   round(data.total_usd, 2),
+                    "tokens":      len(tokens_data),
                     "top_tokens":  top_tokens,
                     "_detail":     {"tokens_data": tokens_data},
                 },
@@ -61,11 +68,7 @@ def _check_wallet_sync(
             if isinstance(e, (httpx.ProxyError, httpx.ConnectTimeout, httpx.ConnectError)):
                 rotator.cooldown(proxy.to_url(), DEAD_PROXY_COOLDOWN_SEC)
 
-    return Result(
-        item=address,
-        status=ResultStatus.ERROR,
-        error=str(last_error) if last_error else "Unknown error",
-    )
+    return _error_result(address, str(last_error) or type(last_error).__name__)
 
 
 class _SvmSignals(QObject):
@@ -84,6 +87,7 @@ class SvmBalanceCheckerModule(BaseModule):
             ColumnDef(key="sol_balance",  label="SOL",         fmt="{:.4f}", sort_type="numeric"),
             ColumnDef(key="total_usd",    label="Total $",     fmt="${:.2f}", sort_type="numeric"),
             ColumnDef(key="top_tokens",   label="Top Tokens"),
+            ColumnDef(key="detail",       label="Note",        width=240, align="left", optional=True),
         ]
 
     def __init__(self) -> None:
@@ -121,35 +125,23 @@ class SvmBalanceCheckerModule(BaseModule):
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="svm-wallet")
 
-        async def _indexed_check(idx: int, addr: str) -> tuple[int, Result]:
+        async def _indexed_check(idx: int, addr: str) -> Result:
             async with semaphore:
                 result = await loop.run_in_executor(
                     executor, _check_wallet_sync, addr, rotator, rpc_url, self._stop_event
                 )
-                return idx, result
+                result.order = idx
+                return result
 
         tasks = [asyncio.create_task(_indexed_check(i, addr)) for i, addr in enumerate(wallets)]
-        buffer: dict[int, Result] = {}
-        next_idx = 0
-
         try:
-            for fut in asyncio.as_completed(tasks):
-                if self._stop_event.is_set():
-                    fut.close()  # as_completed yields coroutines; close unawaited one
-                    for t in tasks:
-                        t.cancel()
-                    break
-                idx, result = await fut
-                buffer[idx] = result
-                while next_idx in buffer:
-                    r = buffer.pop(next_idx)
-                    detail = r.data.pop("_detail", {})
-                    self._results.append(r)
-                    self._details[r.item] = detail
-                    yield r
-                    next_idx += 1
+            async for result in completed_results(tasks, self._stop_event):
+                self._details[result.item] = result.data.pop("_detail", {})
+                self._results.append(result)
+                yield result
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
+            self._results.sort(key=lambda r: r.order or 0)   # экспорт — в порядке файла
             self._signals.run_complete.emit(list(self._results), dict(self._details))
 
     async def stop(self) -> None:

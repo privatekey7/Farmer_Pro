@@ -6,6 +6,7 @@ import re
 from urllib.parse import unquote
 from app.core.models import ProxyConfig
 from app.core.exceptions import ParseError
+from app.core.solana_address import is_solana_address
 
 logger = logging.getLogger(__name__)
 _SCHEME = re.compile(r"^([a-z][a-z\d+.-]*)://", re.IGNORECASE | re.ASCII)
@@ -20,7 +21,8 @@ def parse_lines(filepath: str) -> list[str]:
     if not path.exists():
         raise FileNotFoundError(f"File not found: {filepath}")
     lines = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    # utf-8-sig: «Блокнот» ставит в начало файла BOM, с ним терялась первая строка
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             lines.append(line)
@@ -126,14 +128,24 @@ def _parse_proxy_line(line: str) -> ProxyConfig:
 def parse_wallets(filepath: str) -> list[dict]:
     """
     Определяет тип каждого кошелька:
-    - private_key: 0x + 64 hex символа
+    - private_key: 64 hex символа (0x добавляется, если его нет)
     - mnemonic: 12 или 24 слова
     - address: 0x + 40 hex символа
     """
     result = []
     for line in parse_lines(filepath):
+        if re.fullmatch(r"[0-9a-fA-F]{64}", line):
+            line = "0x" + line
         result.append({"raw": line, "type": _detect_wallet_type(line)})
     return result
+
+
+def parse_solana_addresses(filepath: str) -> tuple[list[str], int]:
+    """(адреса, сколько строк пропущено). Пропущенная строка может быть ключом,
+    поэтому её текст никуда не выводится."""
+    lines = parse_lines(filepath)
+    addresses = [line for line in lines if is_solana_address(line)]
+    return addresses, len(lines) - len(addresses)
 
 
 def _detect_wallet_type(value: str) -> str:

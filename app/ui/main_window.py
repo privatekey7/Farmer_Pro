@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
-    QLabel, QPushButton, QStackedWidget, QProgressBar,
+    QLabel, QPushButton, QStackedWidget, QProgressBar, QMessageBox,
 )
 from PySide6.QtCore import Qt, QUrl, QSettings
 from PySide6.QtGui import QDesktopServices, QShortcut, QKeySequence
@@ -45,7 +45,9 @@ class MainWindow(QMainWindow):
         self._task_runner.on_log.connect(self._on_log)
         self._task_runner.on_finished.connect(self._on_finished)
 
-        self._current_module: BaseModule | None = None
+        self._current_module: BaseModule | None = None    # открытая вкладка
+        self._running_module: BaseModule | None = None    # чей прогон идёт (вкладку могли сменить)
+        self._closing: bool = False    # окно закроется, когда прогон остановится
         self._total_count: int = 0
         self._done_count: int = 0
         self._config_widgets: dict[int, QWidget] = {}
@@ -284,8 +286,35 @@ class MainWindow(QMainWindow):
             self._settings.setValue("mainSplitter", splitter.sizes())
 
     def closeEvent(self, event) -> None:
+        """Во время прогона окно сразу не закрывается: раньше кошелёк обрывался
+        посреди перевода. Прогон останавливается сам, затем _on_finished закрывает окно."""
+        if self._running_module is not None and not self._closing:
+            if not self._confirm_close(self._running_module.moves_funds):
+                event.ignore()
+                return
+            # Пока окно с вопросом было открыто, прогон мог закончиться
+            if self._running_module is not None:
+                self._closing = True
+                self._on_stop()
+                self._stop_btn.setEnabled(False)
+        if self._running_module is not None:
+            show_toast(self, tr("toast_closing"), level="warning", duration_ms=60_000)
+            event.ignore()
+            return
+        self._task_runner.wait(5000)
         self._save_splitter_sizes()
         super().closeEvent(event)
+
+    def _confirm_close(self, moves_funds: bool) -> bool:
+        """True — остановить работу и закрыть окно."""
+        text = tr("close_text_funds" if moves_funds else "close_text")
+        box = QMessageBox(QMessageBox.Warning, tr("close_title"), text, parent=self)
+        stop = box.addButton(tr("close_stop_btn"), QMessageBox.DestructiveRole)
+        stay = box.addButton(tr("close_stay_btn"), QMessageBox.RejectRole)
+        box.setDefaultButton(stay)
+        box.setEscapeButton(stay)
+        box.exec()
+        return box.clickedButton() is stop
 
     # ── Module selection ──
 
@@ -361,6 +390,7 @@ class MainWindow(QMainWindow):
             self._results_table.set_schema(schema)
         self._start_btn.setEnabled(False)
         self._stop_btn.setEnabled(True)
+        self._running_module = self._current_module
 
         self._sidebar.set_module_status(self._current_module, "running")
         self._sidebar.clear_module_progress(self._current_module)
@@ -397,7 +427,12 @@ class MainWindow(QMainWindow):
             self._task_runner.stop_module()
 
     def _on_result(self, result: Result) -> None:
-        self._results_table.add_row(result)
+        module = self._running_module
+        if module is None or module is self._current_module:
+            self._results_table.add_row(result)
+        else:
+            # Вкладку сменили: строка ждёт в кэше своего модуля
+            self._results_cache.setdefault(id(module), []).append(result)
         self._done_count += 1
         if self._total_count > 0:
             display = min(self._done_count, self._total_count)
@@ -405,10 +440,8 @@ class MainWindow(QMainWindow):
             self._progress_bar.setValue(display)
             self._progress_label.setText(f"{display} / {self._total_count}  ({pct}%)")
             # Update sidebar with live count
-            if self._current_module:
-                self._sidebar.set_module_progress(
-                    self._current_module, display, self._total_count
-                )
+            if module:
+                self._sidebar.set_module_progress(module, display, self._total_count)
 
     def _on_log(self, line: str) -> None:
         self._log_widget.append(line)
@@ -417,27 +450,46 @@ class MainWindow(QMainWindow):
             truncated = line[:120] + "…" if len(line) > 120 else line
             self._log_last_line.setText(truncated)
 
-    def _on_finished(self) -> None:
+    def _on_finished(self, error: str, stopped: bool) -> None:
+        """error — причина падения прогона ("" — не упал), stopped — нажат ли Stop."""
         self._start_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
 
-        cached = self._results_table.snapshot()
+        module, self._running_module = self._running_module, None
+        if self._closing:
+            self.close()
+            return
+        if module is None or module is self._current_module:
+            results = self._results_table.snapshot()
+        else:
+            results = self._results_cache.get(id(module), [])
         has_errors = (
-            getattr(self._current_module, "item_errors_are_failures", True)
-            and any(r.status.value == "error" for r in cached)
+            getattr(module, "item_errors_are_failures", True)
+            and any(r.status.value == "error" for r in results)
         )
-        status = "error" if has_errors else "done"
+        # Stop, нажатый на последней строке, ничего не прервал
+        interrupted = stopped and self._done_count < self._total_count
+        status = "error" if error or has_errors else "" if interrupted else "done"
 
-        if self._current_module:
-            self._sidebar.set_module_status(self._current_module, status)
+        if module:
+            self._sidebar.set_module_status(module, status)
 
+        # Полоса остаётся там, где остановился прогон: 100% — только если проверено всё
         if self._total_count > 0:
-            self._progress_bar.setValue(self._total_count)
-            pct = int(self._done_count / self._total_count * 100) if self._total_count else 100
-            self._progress_label.setText(f"{self._done_count} / {self._total_count}  ({pct}%)")
+            done = min(self._done_count, self._total_count)
+            self._progress_bar.setValue(done)
+            self._progress_label.setText(f"{done} / {self._total_count}  ({int(done / self._total_count * 100)}%)")
+        else:
+            self._progress_bar.setRange(0, 1)
+            self._progress_bar.setValue(0 if error else 1)
 
         # Toast notification
-        if has_errors:
+        if error:
+            show_toast(self, tr("toast_failed").format(reason=error), level="error", duration_ms=10000)
+        elif interrupted:
+            show_toast(self, tr("toast_stopped").format(done=self._done_count, total=self._total_count),
+                       level="warning")
+        elif has_errors:
             show_toast(self, tr("toast_finished_errors"), level="warning")
         else:
             show_toast(self, tr("toast_finished_ok"), level="success")

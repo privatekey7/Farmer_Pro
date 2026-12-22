@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QWidget
 
 from app.core.base_module import BaseModule
 from app.core.models import RunContext, Result, ResultStatus, ColumnDef
+from app.core.task_results import STOPPED_ERROR, completed_results
 from app.integrations.proxy_utils import ProxyRotator
 from app.integrations.discord_client import (
     DiscordClient,
@@ -15,6 +16,16 @@ from app.integrations.discord_client import (
 )
 
 RETRY_ATTEMPTS = 3
+
+
+def _error_result(token: str, error: str) -> Result:
+    return Result(
+        item=token,
+        status=ResultStatus.ERROR,
+        error=error,
+        data={"username": None, "user_id": None, "email": None,
+              "has_phone": False, "account_status": "error", "detail": error},
+    )
 
 
 def _check_token_sync(
@@ -27,23 +38,11 @@ def _check_token_sync(
 
     for _ in range(RETRY_ATTEMPTS):
         if stop_event.is_set():
-            return Result(
-                item=token,
-                status=ResultStatus.ERROR,
-                error="Stopped",
-                data={"username": None, "user_id": None, "email": None,
-                      "has_phone": False, "account_status": "error"},
-            )
+            return _error_result(token, STOPPED_ERROR)
 
         proxy = rotator.next()
         if proxy is None:
-            return Result(
-                item=token,
-                status=ResultStatus.ERROR,
-                error="No proxies available",
-                data={"username": None, "user_id": None, "email": None,
-                      "has_phone": False, "account_status": "error"},
-            )
+            return _error_result(token, "No proxies available")
 
         try:
             r = DiscordClient(proxy.to_url()).check_token(token)
@@ -71,17 +70,11 @@ def _check_token_sync(
                           "has_phone": False, "account_status": r.status.value},
                 )
 
-            last_error = "API error"
+            last_error = r.detail or "API error"
         except Exception as e:
             last_error = str(e)
 
-    return Result(
-        item=token,
-        status=ResultStatus.ERROR,
-        error=last_error,
-        data={"username": None, "user_id": None, "email": None,
-              "has_phone": False, "account_status": "error"},
-    )
+    return _error_result(token, last_error)
 
 
 class _DiscordSignals(QObject):
@@ -99,6 +92,7 @@ class DiscordTokenCheckerModule(BaseModule):
             ColumnDef(key="username",        label="Username"),
             ColumnDef(key="email",           label="Email"),
             ColumnDef(key="has_phone",       label="Phone"),
+            ColumnDef(key="detail",          label="Note",     width=240, align="left", optional=True),
         ]
 
     def __init__(self) -> None:
@@ -125,31 +119,21 @@ class DiscordTokenCheckerModule(BaseModule):
         semaphore = asyncio.Semaphore(ctx.concurrency)
         loop = asyncio.get_running_loop()
 
-        async def _indexed_check(idx: int, token: str) -> tuple[int, Result]:
+        async def _indexed_check(idx: int, token: str) -> Result:
             async with semaphore:
                 result = await loop.run_in_executor(
                     None, _check_token_sync, token, rotator, self._stop_event
                 )
-                return idx, result
+                result.order = idx
+                return result
 
         tasks = [asyncio.create_task(_indexed_check(i, t)) for i, t in enumerate(tokens)]
-        buffer: dict[int, Result] = {}
-        next_idx = 0
         try:
-            for fut in asyncio.as_completed(tasks):
-                if self._stop_event.is_set():
-                    fut.close()  # as_completed yields coroutines; close unawaited one
-                    for t in tasks:
-                        t.cancel()
-                    break
-                idx, result = await fut
-                buffer[idx] = result
-                while next_idx in buffer:
-                    r = buffer.pop(next_idx)
-                    self._results.append(r)
-                    yield r
-                    next_idx += 1
+            async for result in completed_results(tasks, self._stop_event):
+                self._results.append(result)
+                yield result
         finally:
+            self._results.sort(key=lambda r: r.order or 0)   # экспорт — в порядке файла
             self._signals.run_complete.emit(list(self._results))
 
     async def stop(self) -> None:
